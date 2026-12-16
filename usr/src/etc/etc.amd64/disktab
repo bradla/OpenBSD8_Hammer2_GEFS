@@ -29,3 +29,16 @@ rdrootb|ramdiskroot|RAM-disk root FS image:\
 	:dt=rdroot:se#512:nt#2:ns#230:nc#16:\
 	:pa#7360:oa#0:ta=4.2BSD:ba#4096:fa#512:\
 	:pc#7360:oc#0:
+
+# HAMMER2 installer ramdisk.  The stock rdrootb above is 7360 sectors (3.59MB)
+# and has nothing left once newfs_hammer2, mount_hammer2, hammer2 and
+# fsck_hammer2 are crunched into instbin: makefs then fails with "No space left
+# on device" and -- the nasty part -- leaves a truncated, LABEL-LESS mr.fs
+# behind, which the next `make` happily rdsetroots into bsd.rd, giving a kernel
+# that panics "cannot open disk, 0x1100/0x2f02, error 22" at boot.
+# Used by distrib/amd64/ramdisk_cd (MRDISKTYPE).  pa#/pc# here MUST equal
+# MINIROOTSIZE in sys/arch/amd64/conf/RAMDISK_CD.
+rdrooth2|ramdiskroot-hammer2|RAM-disk root FS image (HAMMER2 installer):\
+	:dt=rdroot:se#512:nt#2:ns#230:nc#20:\
+	:pa#9200:oa#0:ta=4.2BSD:ba#4096:fa#512:\
+	:pc#9200:oc#0:

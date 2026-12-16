@@ -1,4 +1,4 @@
-/*	$OpenBSD: mount.h,v 1.155 2026/10/18 13:24:28 kettenis Exp $	*/
+/*	$OpenBSD: mount.h,v 1.154 2026/06/10 00:04:38 beck Exp $	*/
 /*	$NetBSD: mount.h,v 1.48 1996/02/18 11:55:47 fvdl Exp $	*/
 
 /*
@@ -258,6 +258,16 @@ struct fusefs_args {
 };
 
 /*
+ * Arguments to mount HAMMER2 file systems
+ */
+struct hammer2_args {
+	char		*fspec;
+	struct export_args export_info;	/* network export information */
+	int		hflags;		/* extended hammer2 mount flags */
+	int		cluster_fd;	/* cluster management pipe/socket */
+};
+
+/*
  * file system statistics
  */
 
@@ -273,6 +283,7 @@ union mount_info {
 	struct msdosfs_args msdosfs_args;
 	struct ntfs_args ntfs_args;
 	struct tmpfs_args tmpfs_args;
+	struct hammer2_args hammer2_args;
 	char __align[160];	/* 64-bit alignment and room to grow */
 };
 
@@ -325,6 +336,7 @@ struct statfs {
 #define	MOUNT_UDF	"udf"		/* UDF */
 #define	MOUNT_TMPFS	"tmpfs"		/* tmpfs */
 #define	MOUNT_FUSEFS	"fuse"		/* FUSE */
+#define	MOUNT_HAMMER2	"hammer2"	/* HAMMER2 */
 
 /*
  * Structure per mounted file system.  Each mounted file system has an
@@ -484,7 +496,11 @@ struct bcachestats {
 };
 #ifdef _KERNEL
 extern struct bcachestats bcstats;
-extern long bufhighpages;
+extern long buflowpages, bufhighpages, bufbackpages;
+#define BUFPAGES_DEFICIT (((buflowpages - bcstats.numbufpages) < 0) ? 0 \
+    : buflowpages - bcstats.numbufpages)
+#define BUFPAGES_INACT (((bcstats.numcleanpages - buflowpages) < 0) ? 0 \
+    : bcstats.numcleanpages - buflowpages)
 extern int bufcachepercent;
 extern void bufadjust(int);
 struct uvm_constraint_range;
@@ -551,6 +567,7 @@ extern	const struct vfsops ntfs_vfsops;
 extern	const struct vfsops udf_vfsops;
 extern	const struct vfsops fusefs_vfsops;
 extern	const struct vfsops tmpfs_vfsops;
+extern	const struct vfsops hammer2_vfsops;
 
 #include <net/radix.h>
 #include <sys/socket.h>		/* XXX for AF_MAX */

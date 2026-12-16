@@ -1,5 +1,5 @@
 #!/bin/ksh
-#	$OpenBSD: install.sub,v 1.1294 2026/11/19 18:19:47 kn Exp $
+#	$OpenBSD: install.sub,v 1.1286 2026/03/25 21:24:29 kn Exp $
 #
 # Copyright (c) 1997-2015 Todd Miller, Theo de Raadt, Ken Westerback
 # Copyright (c) 2015, Robert Peichaer <rpe@openbsd.org>
@@ -85,8 +85,8 @@ wait_cgiinfo() {
 	[[ -s $CGI_INFO ]] || return
 
 	# Extract the list of mirror servers.
-	sed -En 's,^https?://([[A-Za-z0-9:_][]A-Za-z0-9:._-]*),\1,p' $CGI_INFO |
-		grep -v '[[:cntrl:]"$&;<>\`|'\'] >$HTTP_LIST
+	sed -En 's,^https?://([[A-Za-z0-9:_][]A-Za-z0-9:._-]*),\1,p' \
+		$CGI_INFO >$HTTP_LIST 2>/dev/null
 
 	# Extract the previously selected mirror server (first entry in the
 	# ftplist.cgi output, if that has no location info).
@@ -103,6 +103,7 @@ wait_cgiinfo() {
 		esac
 	done <$CGI_INFO
 }
+
 
 # ------------------------------------------------------------------------------
 # Utils functions
@@ -231,7 +232,7 @@ prep_root_mail() {
 	_ufn=${_ufn#/mnt}
 
 	cat <<__EOT >>/mnt/etc/rc.firsttime
-( /usr/bin/mail -s $(quote "$_subject") root <$_ufn && rm $_ufn ) >/dev/null 2>&1 &
+( /usr/bin/mail -s '$_subject' root <$_ufn && rm $_ufn ) >/dev/null 2>&1 &
 __EOT
 }
 
@@ -297,9 +298,9 @@ scan_dmesg() {
 # Extract device names from hw.disknames matching sed expression $1.
 scan_disknames() {
 	bsort $(IFS=,
-		for _d in $(sysctl -n hw.disknames); do
+        	for _d in $(sysctl -n hw.disknames); do
 			echo "${_d%%:*} "
-		done | sed -n "$1")
+        	done | sed -n "$1")
 }
 
 # Return list of disks with softraid chunks, optionally limited to the volume $1.
@@ -439,11 +440,91 @@ disk_has() {
 # and autopartitioning during unattended install by asking for and downloading
 # autopartitioning template. Write the resulting fstab to $2. Abort unattended
 # installation if autopartitioning fails.
+# HAMMER2 support -----------------------------------------------------------
+# Ask which filesystem the root disk should use.  Offered only when the
+# ramdisk actually carries the tools (newfs_hammer2 + mount_hammer2), so a
+# stock ramdisk keeps the official ffs-only behaviour.
+ask_root_fstype() {
+	ROOTFSTYPE=ffs
+	[[ -x /sbin/newfs_hammer2 && -x /sbin/mount_hammer2 ]] || return 0
+	ask "Root filesystem type? (ffs or hammer2)" ffs
+	case $resp in
+	[hH]*)	ROOTFSTYPE=hammer2;;
+	*)	ROOTFSTYPE=ffs;;
+	esac
+}
+
+# HAMMER2 layout for the root disk $1; fstab fragment to $2.
+# BIOS biosboot(8) can only read FFS, so the proven 7.8 shape is used:
+#   a = small FFS boot partition (holds stage2 /boot + /etc/boot.conf)
+#   b = swap (RAM size, capped 8G)
+#   d = rest of the disk, HAMMER2 root (PFS subvolumes instead of e/f/g...)
+# disklabel -F knows nothing about hammer2, so the fragment (with the @ROOT
+# PFS label mount syntax) is written here directly.
+hammer2_autolayout() {
+	local _disk=$1 _f=$2 _swap _pfs
+
+	# The ramdisk sysctl (distrib/special) does not know hw.physmem and
+	# prints nothing on stdout, which must never reach the arithmetic below
+	# (empty operand -> "unexpected '/'" -> autolayout aborts -> disk loop).
+	# Fall back to dmesg "real mem = N"; the 64M floor covers the rest.
+	_swap=$(sysctl -n hw.physmem 2>/dev/null)
+	[[ $_swap == +([0-9]) ]] || _swap=$(dmesg 2>/dev/null |
+	    sed -n 's/^real mem *= *\([0-9]*\).*/\1/p' | sed -n '$p')
+	[[ $_swap == +([0-9]) ]] || _swap=0
+	_swap=$((_swap / 1048576))
+	[[ $_swap -gt 8192 ]] && _swap=8192
+	[[ $_swap -lt 64 ]] && _swap=64
+
+	disklabel -E $_disk >/dev/null 2>&1 <<-__EOT
+		z
+		a a
+
+		64M
+		4.2BSD
+		a b
+
+		${_swap}M
+		swap
+		a d
+
+		*
+		HAMMER2
+		w
+		q
+	__EOT
+
+	# passno 0 for the hammer2 root: /etc/rc runs 'fsck -p', which would
+	# hand fsck_hammer2 the raw form of the mount device -- /dev/rwd0d@ROOT,
+	# not a device node -- so it exits "open: No such file or directory"
+	# and rc drops to single user.  (fsck_hammer2 does accept -p; teaching
+	# it to strip @LABEL is the other half of the fix, in the tool.)
+	echo "/dev/${_disk}d@ROOT / hammer2 rw 0 0" >$_f
+	# Extra PFS labels carved out of the SAME HAMMER2 volume as separate
+	# mount points, mimicking the FFS autolayout (/home, /var, /tmp).  They
+	# share the volume's free space (no fixed per-PFS size).  Space-separated
+	# LABEL:mountpoint pairs; override or set empty (single-@ROOT) via the
+	# environment.  newfs_hammer2 writes at most MAXLABELS-1 (3) PFSes into
+	# the super-root's embedded blockset; configure_disk() creates ROOT + 2
+	# there and any beyond via `hammer2 pfs-create'.
+	: ${HAMMER2_PFS="HOME:/home VAR:/var TMP:/tmp"}
+	for _pfs in $HAMMER2_PFS; do
+		echo "/dev/${_disk}d@${_pfs%%:*} ${_pfs##*:} hammer2 rw 0 0" >>$_f
+	done
+	echo "/dev/${_disk}a /boot ffs rw 1 2" >>$_f
+}
+
 disklabel_autolayout() {
 	local _disk=$1 _f=$2 _dl=/tmp/i/disklabel.auto _op _qst
 
 	# Skip disklabel auto-layout for any disk except the root disk.
 	[[ $_disk != $ROOTDISK ]] && return
+
+	# HAMMER2 root: single-partition layout instead of the FFS auto-layout.
+	if [[ $ROOTFSTYPE == hammer2 ]]; then
+		hammer2_autolayout $_disk $_f
+		return
+	fi
 
 	while $AI; do
 		ask "URL to autopartitioning template for disklabel?" none
@@ -478,9 +559,12 @@ disklabel_autolayout() {
 
 # Create a partition table and configure the partition layout for disk $1.
 configure_disk() {
-	local _disk=$1 _fstab=/tmp/i/fstab.$1 _opt
+	local _disk=$1 _fstab=/tmp/i/fstab.$1 _opt _rdev _lbl _h2done _Largs _p _m _f _r _extra _n
 
 	make_dev $_disk || return
+
+	# Choose the root filesystem type before the disklabel step.
+	[[ $_disk == $ROOTDISK ]] && ask_root_fstype
 
 	# Deal with disklabels, including editing the root disklabel
 	# and labeling additional disks. This is machine-dependent since
@@ -490,7 +574,8 @@ configure_disk() {
 	md_prep_disklabel $_disk || return
 
 	# Make sure a '/' mount point exists on the root disk.
-	if ! grep -qs ' / ffs ' /tmp/i/fstab.$ROOTDISK; then
+	# NB: grep -E -- OpenBSD BRE does not support \| alternation.
+	if ! grep -qsE ' / (ffs|hammer2) ' /tmp/i/fstab.$ROOTDISK; then
 		echo "'/' must be configured!"
 		$AI && exit 1 || return 1
 	fi
@@ -523,9 +608,49 @@ configure_disk() {
 			$AI && exit 1 || return 1
 		fi
 
-		# Add ffs filesystems to list after newfs'ing them. Ignore
-		# other filesystems.
+		# Add ffs and hammer2 filesystems to list after newfs'ing
+		# them. Ignore other filesystems.
 		while read _pp _mp _fstype _rest; do
+			if [[ $_fstype == hammer2 ]]; then
+				# /dev/sd0d@LABEL -> device + PFS label.  Many
+				# PFSes share one HAMMER2 volume: newfs the device
+				# once.  newfs_hammer2 writes at most 3 labels into
+				# the super-root's embedded blockset, so create the
+				# first <=3 with -L and any overflow with `hammer2
+				# pfs-create' via a temporary @ROOT mount.
+				_rdev=${_pp%@*}
+				if [[ " $_h2done " != *" $_rdev "* ]]; then
+					_Largs= _extra= _n=0
+					while read _p _m _f _r; do
+						[[ $_f == hammer2 && ${_p%@*} == $_rdev ]] || continue
+						_lbl=${_p##*@}; [[ $_lbl == $_p ]] && _lbl=ROOT
+						if [[ $_n -lt 3 ]]; then
+							_Largs="$_Largs -L $_lbl"; _n=$(($_n + 1))
+						else
+							_extra="$_extra $_lbl"
+						fi
+					done <$_fstab
+					newfs_hammer2 $_Largs $_rdev
+					if [[ -n $_extra ]]; then
+# Create the overflow PFSes (beyond newfs's 3-label
+						# cap) WITHOUT ever unmounting @ROOT: unmounting then
+						# remounting the same device trips an intermittent
+						# vnode-lifecycle race in the port (the temp mount is
+						# left un-releasable, EBUSY).  Instead mount @ROOT at
+						# its REAL mountpoint /mnt right here, create the
+						# extra PFSes through it, and leave it mounted.
+						# mount_fs() skips already-mounted filesystems, so
+						# @ROOT is mounted exactly once for the whole install.
+						mount_hammer2 ${_rdev}@ROOT /mnt
+						for _lbl in $_extra; do
+							hammer2 -s /mnt pfs-create $_lbl
+						done
+					fi
+					_h2done="$_h2done $_rdev"
+				fi
+				FSENT="$FSENT $_mp!$_pp!$_fstype"
+				continue
+			fi
 			[[ $_fstype == ffs ]] || continue
 
 			# Default to FFS2 unless otherwise directed.
@@ -536,9 +661,26 @@ configure_disk() {
 			fi
 			newfs -q $_opt ${_pp##/dev/}
 
+			# HAMMER2 root: prime the FFS boot partition with a
+			# boot.conf so stage2 (hammer2-capable) chains to the
+			# root partition.  TODO: hd0d assumes BIOS disk 0.
+			if [[ $ROOTFSTYPE == hammer2 && $_mp == /boot ]]; then
+				mkdir -p /tmp/i/bootfs
+				if mount -t ffs $_pp /tmp/i/bootfs 2>/dev/null; then
+					mkdir -p /tmp/i/bootfs/etc
+					# 'set device/image' (not 'boot') so the
+					# boot> prompt still appears with its
+					# timeout -- a bare 'boot' ends boot.conf
+					# parsing and skips the prompt (no boot -s).
+					echo "set device hd0d\nset image /bsd" \
+					    >/tmp/i/bootfs/etc/boot.conf
+					umount /tmp/i/bootfs
+				fi
+			fi
+
 			# N.B.: '!' is lexically < '/'.
 			# That is required for correct sorting of mount points.
-			FSENT="$FSENT $_mp!$_pp"
+			FSENT="$FSENT $_mp!$_pp!$_fstype"
 		done <$_fstab
 	fi
 
@@ -1351,9 +1493,9 @@ configure_ifs() {
 	while :; do
 		set -sA _ifs -- $(get_ifs)
 
-		# Skip all interface configuration questions if there is no
-		# physical interface to begin with.
-		((${#_ifs[*]} == 0)) && break
+                # Skip all interface configuration questions if there is no
+                # physical interface to begin with.
+                ((${#_ifs[*]} == 0)) && break
 
 		# Discover last configured vlan interface and increment its
 		# minor for the next offered vlan interface.
@@ -1475,6 +1617,7 @@ get_fqdn() {
 
 	echo "${_dn:=my.domain}"
 }
+
 
 # ------------------------------------------------------------------------------
 # Support functions for install_sets()
@@ -1602,7 +1745,7 @@ unpriv2() {
 }
 
 # Find and list filesystems to store the prefetched sets. Prefer filesystems
-# which are not used during extraction with 1G free space. Otherwise search
+# which are not used during extraction with 512M free space. Otherwise search
 # any other filesystem that has 2 GB free space to prevent overflow during
 # extraction.
 prefetcharea_fs_list() {
@@ -1616,9 +1759,9 @@ prefetcharea_fs_list() {
 	) | (
 		while read a a a a m m; do
 			[[ $m == /mnt/@(tmp|home|usr/@(src,obj,xobj))@(|/*) ]] &&
-				((a > 1048576)) && echo $m && continue
+				((a > 524288)) && echo $m && continue
 			[[ $m == /mnt@(|/*) ]] &&
-				((a > 1048576 * 2)) && echo $m
+				((a > 524288 * 4)) && echo $m
 		done
 	) | (
 		while read fs; do
@@ -1792,9 +1935,8 @@ install_files() {
 		# versioned areas which will be replaced from the new sets
 		if isin base$VERSION.tgz $_get_sets; then
 			rm -rf /mnt/usr/share/relink/*
-			rm -rf /mnt/usr/lib/libLLVM.so.[0-9].0
+			rm -rf /mnt/usr/lib/libLLVM.so.[0-8].0
 			rm -rf /mnt/usr/libdata/perl5
-			rm -f /mnt/usr/libexec/cpp
 		fi
 		if isin comp$VERSION.tgz $_get_sets; then
 			rm -rf /mnt/usr/lib/{gcc-lib,clang}
@@ -2140,6 +2282,7 @@ mount_mnt2() {
 	mount -o ro,$_opts /dev/$_dev$resp /mnt2
 }
 
+
 # ------------------------------------------------------------------------------
 # Functions used in install.sh/upgrade.sh and its associates
 # ------------------------------------------------------------------------------
@@ -2366,6 +2509,7 @@ set_timezone() {
 		TZ=${TZ#*${_zoneroot#/mnt}/}
 	fi
 
+	wait_cgiinfo
 	isin "$CGI_TZ" $(<$_zonefile) && TZ=$CGI_TZ
 
 	# If neither the base or HTTP_LIST gave a hint, and this is the
@@ -2431,6 +2575,7 @@ get_rootinfo() {
 	local _rootdisks=$(get_dkdevs_root) _dkdev
 	local _q="Which disk is the root disk? ('?' for details)"
 
+	
 	if [[ $MODE == install ]]; then
 		# Prefer disks bigger than 1G as small ones tend to be install
 		# media, softraid(4) key disks or tiny USB sticks or SD cards.
@@ -2711,7 +2856,7 @@ munge_fstab() {
 			$_opt == *noauto* ||
 			$_opt == *xx* ]] && continue
 
-		[[ $_fstype == ffs ]] && _mode=rw || _mode=ro
+		[[ $_fstype == @(ffs|hammer2) ]] && _mode=rw || _mode=ro
 		_opt=$(echo $_opt | sed "s,[[:<:]]r[wo][[:>:]],${_mode},")
 
 		echo $_dev /mnt${_mp%/} $_fstype $_opt $_rest
@@ -2755,15 +2900,26 @@ check_fs() {
 # Must mount filesystems manually, one at a time, so we can make sure the mount
 # points exist.
 mount_fs() {
-	local _async=$1 _dev _mp _fstype _opt _rest _msg _fail
+	local _async=$1 _dev _mp _fstype _opt _rest _msg _fail _aopt
 
 	while read _dev _mp _fstype _opt _rest; do
 		# If not the root filesystem, make sure the mount
 		# point is present.
 		[[ $_mp == /mnt ]] || mkdir -p $_mp
 
+		# Skip filesystems already mounted: the HAMMER2 root is
+		# pre-mounted in configure_disk (so its overflow PFSes can be
+		# created without an unmount/remount of the same device, which
+		# trips a vnode-lifecycle race in the port).
+		mount | grep -q " on $_mp type " && continue
+
+		# The async mount option is ffs-only; mount_hammer2 (and other
+		# non-ffs helpers) reject it.
+		_aopt=$_async
+		[[ $_fstype == ffs ]] || _aopt=
+
 		# Mount the filesystem. Remember any failure.
-		_msg=$(mount -v -t $_fstype $_async -o $_opt $_dev $_mp) ||
+		_msg=$(mount -v -t $_fstype $_aopt -o $_opt $_dev $_mp) ||
 			_fail="$_fail\n$_mp ($_dev)"
 		echo $_msg | sed 's/, ctime=[^,)]*//'
 	done </etc/fstab
@@ -2793,7 +2949,7 @@ install_sets() {
 	local _cddevs=$(get_cddevs) _d=$CGI_METHOD _im _locs=disk _src
 
 	# Offer network methods if there are physical interfaces.
-	if [[ -n $(get_ifs) ]]; then
+        if [[ -n $(get_ifs) ]]; then
 		_locs="$_locs http"
 
 		# Offer NFS if the ramdisk supports it.
@@ -2806,7 +2962,7 @@ install_sets() {
 		: ${_d:=http}
 	fi
 
-	# Default to CD, assuming it is installXY.iso containing sets.
+        # Default to CD, assuming it is installXY.iso containing sets.
 	[[ -n $_cddevs ]] && : ${_d:=cd0}
 
 	# Without network or CD, only disk is valid and available.
@@ -2891,6 +3047,23 @@ apply() {
 		[[ -n $CPROM ]] &&
 			echo "stty $CPROM $CSPEED\nset tty $CPROM" \
 				>>/mnt/etc/boot.conf
+		# HAMMER2 root: stage2 is loaded from the FFS /boot partition
+		# and reads ITS /etc/boot.conf -- the one on the hammer2 root
+		# is never looked at.  Console lines first, then point the
+		# default kernel at the hammer2 partition with 'set device' +
+		# 'set image' rather than a bare 'boot': a 'boot' command ends
+		# boot.conf parsing and boots immediately, which suppressed the
+		# interactive boot> prompt (and thus 'boot -s').  set device/
+		# image leaves the 5s prompt in place and still auto-boots
+		# hd0d:/bsd on timeout.
+		if [[ $ROOTFSTYPE == hammer2 && -d /mnt/boot/etc ]]; then
+			rm -f /mnt/boot/etc/boot.conf
+			[[ -n $CPROM ]] &&
+				echo "stty $CPROM $CSPEED\nset tty $CPROM" \
+					>>/mnt/boot/etc/boot.conf
+			echo "set device hd0d\nset image /bsd" \
+				>>/mnt/boot/etc/boot.conf
+		fi
 	fi
 
 	ln -sf /usr/share/zoneinfo/$TZ /mnt/etc/localtime
@@ -3086,7 +3259,7 @@ do_autoinstall() {
 	/$AI_MODE -af /tmp/ai/ai.$AI_MODE.conf 2>&1 </dev/null |
 		tee /dev/stderr | sed "s/^.*$(echo '\r')//" >/tmp/ai/ai.log
 
-	$UU || [[ -f /tmp/ai/ai.done ]] ||
+	$UU || [[ -f /tmp/ai/ai.done ]] || 
 		err_exit "failed; check /tmp/ai/ai.log"
 
 	# Email autoinstall protocol to root on next boot.
@@ -3214,9 +3387,6 @@ do_install() {
 	user_setup
 	ask_root_sshd
 
-	# Ensure that previous installer choices (e.g. timezone) are available.
-	wait_cgiinfo
-
 	# Set TZ variable based on zonefile and user selection.
 	set_timezone /var/tzlist
 
@@ -3254,13 +3424,24 @@ do_install() {
 	# Write fstab entries to fstab in mount point alphabetic order
 	# to enforce a rational mount order.
 	for _mp in $(bsort $FSENT); do
+		_fstype=${_mp##*!}
+		_mp=${_mp%!*}
 		_pp=${_mp##*!}
 		_mp=${_mp%!*}
-		echo -n "$_pp $_mp ffs rw"
+		echo -n "$_pp $_mp $_fstype rw"
 
 		# Only '/' is neither nodev nor nosuid. i.e. it can obviously
 		# *always* contain devices or setuid programs.
-		[[ $_mp == / ]] && { echo " 1 1"; continue; }
+		# HAMMER2: passno 0 -- /etc/rc runs 'fsck -p', which hands
+		# fsck_hammer2 the RAW form of the mount device
+		# (/dev/rwd0d@ROOT), which is not a device node: it exits
+		# "open: No such file or directory" and rc drops to single
+		# user.  Skipping the boot-time check matches the proven 7.8
+		# install.  (Revisit once fsck_hammer2 strips @LABEL.)
+		if [[ $_mp == / ]]; then
+			[[ $_fstype == hammer2 ]] && echo " 0 0" || echo " 1 1"
+			continue
+		fi
 
 		# Every other mounted filesystem is nodev. If the user chooses
 		# to mount /dev as a separate filesystem, then on the user's
@@ -3292,7 +3473,7 @@ do_install() {
 		/usr/X11R6|/usr/X11R6/bin)	;;
 		*)	echo -n ",nosuid"	;;
 		esac
-		echo " 1 2"
+		[[ $_fstype == hammer2 ]] && echo " 0 0" || echo " 1 2"
 	done >>/tmp/i/fstab
 
 	# Create a skeletal /etc/fstab which is usable for the installation
@@ -3312,7 +3493,7 @@ do_install() {
 	# Set 'wxallowed' mount option for the filesystem /usr/local resides on.
 	_mp=$(df /mnt/usr/local | sed '$!d')
 	_mp=${_mp##*/mnt}
-	sed -i "s#\( ${_mp:-/} ffs rw\)#\1,wxallowed#" /tmp/i/fstab
+	sed -i "s#\(${_mp:-/} ffs rw\)#\1,wxallowed#" /tmp/i/fstab
 
 	# If we did not succeed at setting TZ yet, we try again
 	# using the timezone names extracted from the base set.
@@ -3558,6 +3739,7 @@ start_watchdog() {
 # above, so it's safest to put this code here rather than at the top.
 # ------------------------------------------------------------------------------
 
+
 PARTITIONS=a-p
 (( $(sysctl -n kern.maxpartitions) == 52 )) && PARTITIONS=a-zA-Z
 
@@ -3610,8 +3792,8 @@ dmesgtail >$DMESGBOOT
 #	md_consoleinfo()	  - set CDEV, CTTY, CSPEED, CPROM
 #
 # The following functions can be provided if required:
-#	md_fw()			  - device specific firmware quirks
-#	md_prep_fdisk()		  - put a partition table on the disk
+#	md_fw()                   - device specific firmware quirks
+#	md_prep_fdisk()           - put a partition table on the disk
 #
 # The following variables can be provided if required:
 #	MDEFI       - set to 'y' on archs that support GPT partitioning

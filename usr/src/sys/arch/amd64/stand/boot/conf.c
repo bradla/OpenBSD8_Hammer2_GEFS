@@ -31,7 +31,6 @@
 #include <libsa.h>
 #include <lib/libsa/ufs.h>
 #include <lib/libsa/ufs2.h>
-#include <lib/libsa/hammer2.h>
 #ifdef notdef
 #include <lib/libsa/cd9660.h>
 #include <lib/libsa/fat.h>
@@ -69,10 +68,6 @@ struct fs_ops file_system[] = {
 #ifndef FDBOOT
 	{ ufs2_open,   ufs2_close,   ufs2_read,   ufs2_write,   ufs2_seek,
 	  ufs2_stat,   ufs2_readdir, ufs2_fchmod },
-#endif
-#ifndef FDBOOT
-       { hammer2_open, hammer2_close, hammer2_read, hammer2_write, hammer2_seek,
-         hammer2_stat, hammer2_readdir, hammer2_fchmod },
 #endif
 #ifdef notdef
 	{ fat_open,    fat_close,    fat_read,    fat_write,    fat_seek,

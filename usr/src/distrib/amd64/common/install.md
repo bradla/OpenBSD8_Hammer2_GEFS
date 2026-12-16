@@ -1,4 +1,4 @@
-#	$OpenBSD: install.md,v 1.66 2025/03/29 14:26:41 kn Exp $
+#	$OpenBSD: install.md,v 1.67 2026/09/19 17:07:29 deraadt Exp $
 #
 # Copyright (c) 1996 The NetBSD Foundation, Inc.
 # All rights reserved.
@@ -36,24 +36,10 @@ MDXAPERTURE=2
 MDXDM=y
 NCPU=$(sysctl -n hw.ncpufound)
 
-# Two reasons to prefer GPT instead of MBR
-grep -q -e '^efifb0 at mainbus0' -e '^acpi0 at bios0: ACPI [5-9]\.' \
-    $DMESGBOOT && MDEFI=y
+# Shall we prefer GPT instead of MBR?
+grep -q -e '^efi0 at bios0' $DMESGBOOT && MDEFI=y
 
 md_installboot() {
-	# HAMMER2 root: bootblocks and stage2 live on the small FFS boot
-	# partition ('a', mounted /boot); stage files come from the hammer2
-	# root's /usr/mdec.  Stage2 (with the hammer2 libsa driver) then
-	# chains to /bsd on the root via /boot/etc/boot.conf.
-	if [[ $ROOTFSTYPE == hammer2 ]]; then
-		if ! installboot -cr /mnt/boot ${1} \
-		    /mnt/usr/mdec/biosboot /mnt/usr/mdec/boot; then
-			echo "\nFailed to install bootblocks."
-			echo "You will not be able to boot OpenBSD from ${1}."
-			exit
-		fi
-		return
-	fi
 	if ! installboot -cr /mnt ${1}; then
 		echo "\nFailed to install bootblocks."
 		echo "You will not be able to boot OpenBSD from ${1}."

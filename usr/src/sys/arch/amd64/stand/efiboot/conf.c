@@ -31,7 +31,6 @@
 #include <libsa.h>
 #include <lib/libsa/ufs.h>
 #include <lib/libsa/ufs2.h>
-#include <lib/libsa/hammer2.h>
 #include <lib/libsa/tftp.h>
 #include <lib/libsa/cd9660.h>
 #include <dev/cons.h>
@@ -71,8 +70,6 @@ struct fs_ops file_system[] = {
 	  ufs_stat,    ufs_readdir,  ufs_fchmod },
 	{ ufs2_open,   ufs2_close,   ufs2_read,   ufs2_write,   ufs2_seek,
 	  ufs2_stat,   ufs2_readdir, ufs2_fchmod },
-        { hammer2_open, hammer2_close, hammer2_read, hammer2_write, hammer2_seek,
-          hammer2_stat, hammer2_readdir, hammer2_fchmod },
 	{ cd9660_open, cd9660_close, cd9660_read, cd9660_write, cd9660_seek,
 	  cd9660_stat, cd9660_readdir },
 	{ esp_open,    esp_close,    esp_read,    esp_write,    esp_seek,

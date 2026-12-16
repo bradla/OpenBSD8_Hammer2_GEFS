@@ -1,7 +1,7 @@
-#	$OpenBSD: list,v 1.6 2023/04/28 01:24:14 kevlo Exp $
+#	$OpenBSD: list,v 1.8 2026/12/16 00:50:15 kevlo Exp $
 
 SRCDIRS distrib/special
-SRCDIRS sbin
+
 # copy the crunched binary, link to it, and kill it
 COPY	${OBJDIR}/instbin			instbin
 LINK	instbin					bin/arch
@@ -81,6 +81,15 @@ COPY	${DESTDIR}/etc/firmware/bnx-rv2p	etc/firmware/bnx-rv2p
 COPY	${DESTDIR}/etc/firmware/bnx-xi-rv2p	etc/firmware/bnx-xi-rv2p
 COPY	${DESTDIR}/etc/firmware/bnx-xi90-rv2p	etc/firmware/bnx-xi90-rv2p
 
+COPY	${DESTDIR}/etc/firmware/rge-rtl8125	etc/firmware/rge-rtl8125
+COPY	${DESTDIR}/etc/firmware/rge-rtl8125b	etc/firmware/rge-rtl8125b
+COPY	${DESTDIR}/etc/firmware/rge-rtl8125bp	etc/firmware/rge-rtl8125bp
+COPY	${DESTDIR}/etc/firmware/rge-rtl8125d-1	etc/firmware/rge-rtl8125d-1
+COPY	${DESTDIR}/etc/firmware/rge-rtl8125d-2	etc/firmware/rge-rtl8125d-2
+COPY	${DESTDIR}/etc/firmware/rge-rtl8126-1	etc/firmware/rge-rtl8126-1
+COPY	${DESTDIR}/etc/firmware/rge-rtl8126-2	etc/firmware/rge-rtl8126-2
+COPY	${DESTDIR}/etc/firmware/rge-rtl8127	etc/firmware/rge-rtl8127
+
 COPY	${DESTDIR}/etc/firmware/ral-rt2561	etc/firmware/ral-rt2561
 COPY	${DESTDIR}/etc/firmware/ral-rt2561s	etc/firmware/ral-rt2561s
 COPY	${DESTDIR}/etc/firmware/ral-rt2661	etc/firmware/ral-rt2661
@@ -134,16 +143,3 @@ SYMLINK	install.sub				install
 SYMLINK	install.sub				upgrade
 
 TZ
-
-# HAMMER2 install-target tools
-LINK   instbin                         sbin/newfs_hammer2
-LINK   instbin                         sbin/mount_hammer2
-
-# hammer2(8) itself: without it a rescue boot cannot inspect or repair a
-# HAMMER2 root (pfs-list, recover, bulkfree, ...), and mount_hammer2 could not
-# start the cluster service.  Needs libdmsg + libpthread, hence the LIBS line.
-LINK   instbin                         sbin/hammer2
-# crunchgen default is "-lstubs -lutil -lm -ltls -lssl -lcrypto -levent -lc -lz";
-# hammer2(8) additionally needs libdmsg (cluster/service commands) and pthreads.
-LIBS   -lstubs -lutil -lm -ldmsg -ltls -lssl -lcrypto -levent -lpthread -lc -lz
-LINK   instbin                         sbin/fsck_hammer2

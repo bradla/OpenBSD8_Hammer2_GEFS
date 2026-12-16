@@ -135,11 +135,7 @@ bios_getdiskinfo(int dev, bios_diskinfo_t *pdi)
 	 * Future hangs (when reported) can be "fixed"
 	 * with getSYSCONFaddr() and an exceptions list.
 	 */
-	/*
-	 * hd0 to hd3 and the boot disk.  Without EDD we fall back to CHS,
-	 * which can't reach past the first 8GB of a disk.
-	 */
-	if (dev & 0x80 && (dev <= 0x83 || dev == bios_bootdev)) {
+	if (dev & 0x80 && (dev == 0x80 || dev == 0x81 || dev == bios_bootdev)) {
 		int bm;
 
 #ifdef BIOS_DEBUG

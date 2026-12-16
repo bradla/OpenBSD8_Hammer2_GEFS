@@ -1,4 +1,4 @@
-#	$OpenBSD: files,v 1.752 2026/03/16 14:57:34 claudio Exp $
+#	$OpenBSD: files,v 1.759 2026/12/06 14:53:06 stsp Exp $
 #	$NetBSD: files,v 1.87 1996/05/19 17:17:50 jonathan Exp $
 
 #	@(#)files.newconf	7.5 (Berkeley) 5/10/93
@@ -75,7 +75,6 @@ define	ax88190		# AX88190-family Ethernet controllers
 
 # a wscons output device; used later, but needs to be near the top for
 # common file (e.g. vga) definitions.
-define	wsdisplaydev		{[mux = 1]}
 define	wsemuldisplaydev	{[console = -1], [primary = -1], [mux = 1]}
 define	wskbddev		{[console = -1], [mux = 1]}
 define	wsmousedev		{[mux = 0]}
@@ -349,9 +348,12 @@ file	dev/ic/lpt.c			lpt & (lpt_isa | lpt_localbus |
 					       lpt_ebus) needs-flag
 
 # STI (hp graphics)
-device	sti: wsemuldisplaydev
+device	sti {}
 file	dev/ic/sti.c			sti & (sti_gedoens |
 					       sti_pci) needs-flag
+device	stifb: wsemuldisplaydev
+attach	stifb at sti
+file	dev/ic/stifb.c			stifb
 
 # Initio ULTRA WIDE/ULTRA2 WIDE SCSI Controllers
 device	iha: scsi
@@ -759,7 +761,6 @@ file kern/kern_timeout.c
 file kern/kern_uuid.c
 file kern/kern_watchdog.c		!small_kernel
 file kern/kern_task.c
-file kern/kern_srp.c
 file kern/kern_xcall.c			xcall			needs-flag
 file kern/kern_xxx.c
 file kern/sched_bsd.c
@@ -842,27 +843,6 @@ file tmpfs/tmpfs_vfsops.c		tmpfs
 file tmpfs/tmpfs_vnops.c		tmpfs
 file tmpfs/tmpfs_specops.c		tmpfs
 file tmpfs/tmpfs_fifoops.c		tmpfs & fifo
-file hammer2/hammer2_admin.c           hammer2
-file hammer2/hammer2_bulkfree.c        hammer2
-file hammer2/hammer2_ccms.c            hammer2
-file hammer2/hammer2_chain.c           hammer2
-file hammer2/hammer2_cluster.c         hammer2
-file hammer2/hammer2_flush.c           hammer2
-file hammer2/hammer2_freemap.c         hammer2
-file hammer2/hammer2_inode.c           hammer2
-file hammer2/hammer2_io.c              hammer2
-file hammer2/hammer2_ioctl.c           hammer2
-file hammer2/hammer2_iocom.c           hammer2
-file hammer2/hammer2_lz4.c             hammer2
-file hammer2/hammer2_ondisk.c          hammer2
-file hammer2/hammer2_strategy.c        hammer2
-file hammer2/hammer2_subr.c            hammer2
-file hammer2/hammer2_synchro.c         hammer2
-file hammer2/hammer2_vfsops.c          hammer2
-file hammer2/hammer2_vnops.c           hammer2
-file hammer2/hammer2_xops.c            hammer2
-file hammer2/hammer2_msgops.c          hammer2
-file hammer2/xxhash/xxhash.c           hammer2
 file net/art.c
 file net/bpf.c				bpfilter		needs-count
 file net/bpf_filter.c			bpfilter
@@ -927,6 +907,7 @@ file net80211/ieee80211_ra.c		wlan
 file net80211/ieee80211_ra_vht.c	wlan
 file net80211/ieee80211_rssadapt.c	wlan
 file net80211/ieee80211_regdomain.c	wlan
+file net80211/ieee80211_sae.c		wlan
 file netinet/if_ether.c			ether
 file netinet/igmp.c
 file netinet/in.c
@@ -986,6 +967,17 @@ file crypto/poly1305.c			ipsec | crypto
 file crypto/siphash.c
 file crypto/blake2s.c			wg
 file crypto/curve25519.c		wg
+file crypto/i31_add.c			wlan
+file crypto/i31_bit_length.c		wlan
+file crypto/i31_decode.c		wlan
+file crypto/i31_decode_cmp.c		wlan
+file crypto/i31_encode.c		wlan
+file crypto/i31_iszero.c		wlan
+file crypto/i31_muladd_small.c		wlan
+file crypto/i31_reduce.c		wlan
+file crypto/i31_sub.c			wlan
+file crypto/i31_zero.c			wlan
+file crypto/ec_p256_m31.c		wlan
 file netmpls/mpls_input.c		mpls
 file netmpls/mpls_output.c		mpls
 file netmpls/mpls_proto.c		mpls
@@ -1100,7 +1092,6 @@ file lib/libkern/getsn.c
 file lib/libkern/random.c
 file lib/libkern/explicit_bzero.c
 file lib/libkern/timingsafe_bcmp.c
-file lib/libkern/icrc32.c
 file lib/libkern/arch/${MACHINE_ARCH}/strchr.S | lib/libkern/strchr.c
 file lib/libkern/arch/${MACHINE_ARCH}/strrchr.S | lib/libkern/strrchr.c
 file lib/libkern/arch/${MACHINE_ARCH}/imax.S | lib/libkern/imax.c

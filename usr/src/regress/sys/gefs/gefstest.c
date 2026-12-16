@@ -1,0 +1,1794 @@
+/*	$OpenBSD$	*/
+/*
+ * Regression tests for gefs(4).  Nothing in here is specific to gefs:
+ * every test describes behaviour that ffs has too, so "make FS=ffs" is
+ * the way to find out if a failure is the file system or the test.
+ *
+ * usage: gefstest [-v] [-n count] [-s seed] [-t timeout] test directory
+ *
+ * Each test runs in a child process in an empty directory of its own.
+ * The parent reports a test that is stuck, even if the child is asleep
+ * in the kernel and cannot be killed.
+ *
+ * "tree" leaves its files behind.  "treecheck" with the same -n and -s
+ * works out what they should be and compares, so that it can be used
+ * after a remount, or on a copy of the disk.
+ */
+#include <sys/types.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+
+#include <dirent.h>
+#include <err.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fts.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define BLK	16384		/* gefs block size */
+
+static int	verbose, nfail;
+static int	count = -1;
+static uint32_t	seed = 1, rngstate;
+
+/* ---- helpers ---- */
+
+static void
+ok(int cond, const char *fmt, ...)
+{
+	int save = errno;
+	va_list ap;
+
+	if (cond && !verbose)
+		return;
+	printf("%s: ", cond ? "ok" : "FAIL");
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	printf("\n");
+	fflush(stdout);
+	if (!cond)
+		nfail++;
+	errno = save;
+}
+
+/* the call must fail with the given errno */
+static void
+fails(int r, int want, const char *what)
+{
+	int e = errno;
+
+	if (r != -1)
+		ok(0, "%s: succeeded, expected \"%s\"", what, strerror(want));
+	else
+		ok(e == want, "%s: got \"%s\", expected \"%s\"", what,
+		    strerror(e), strerror(want));
+}
+
+/* the call must work; there is no point in going on if it does not */
+static int
+must(int r, const char *what)
+{
+	if (r == -1)
+		err(1, "FAIL: %s", what);
+	return r;
+}
+
+static uint32_t
+rnd(uint32_t n)
+{
+	rngstate ^= rngstate << 13;
+	rngstate ^= rngstate >> 17;
+	rngstate ^= rngstate << 5;
+	return rngstate % n;
+}
+
+static void
+srnd(uint32_t s)
+{
+	rngstate = s * 2654435761U + 1;
+	if (rngstate == 0)
+		rngstate = 1;
+}
+
+/* file contents: depends on the seed and on the offset */
+static void
+pattern(char *buf, size_t n, off_t off, uint32_t s)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		buf[i] = ((off + i) * 31 + ((off + i) >> 8) * 7 + s * 13) & 0xff;
+}
+
+static void
+xwrite(int fd, const void *buf, size_t n, off_t off)
+{
+	ssize_t r;
+
+	if ((r = pwrite(fd, buf, n, off)) == -1)
+		err(1, "FAIL: pwrite %zu at %lld", n, (long long)off);
+	if ((size_t)r != n)
+		errx(1, "FAIL: short pwrite %zd of %zu", r, n);
+}
+
+static void
+mkfile(const char *name, size_t n, uint32_t s)
+{
+	char *buf;
+	int fd;
+
+	if ((buf = malloc(n + 1)) == NULL)
+		err(1, "malloc");
+	pattern(buf, n, 0, s);
+	fd = must(open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644), name);
+	if (n > 0)
+		xwrite(fd, buf, n, 0);
+	must(close(fd), "close");
+	free(buf);
+}
+
+/* 1 if the file has exactly these contents */
+static int
+isfile(const char *name, size_t n, uint32_t s)
+{
+	char *want, *have;
+	struct stat st;
+	int fd, r;
+
+	if ((fd = open(name, O_RDONLY)) == -1 || fstat(fd, &st) == -1) {
+		warn("%s", name);
+		if (fd != -1)
+			close(fd);
+		return 0;
+	}
+	if ((want = malloc(n + 1)) == NULL || (have = malloc(n + 1)) == NULL)
+		err(1, "malloc");
+	pattern(want, n, 0, s);
+	r = (size_t)st.st_size == n && read(fd, have, n + 1) == (ssize_t)n &&
+	    memcmp(want, have, n) == 0;
+	free(want);
+	free(have);
+	close(fd);
+	return r;
+}
+
+static int
+exists(const char *name)
+{
+	struct stat st;
+
+	return lstat(name, &st) == 0;
+}
+
+static int
+countdir(const char *name)
+{
+	struct dirent *de;
+	DIR *d;
+	int n = 0;
+
+	if ((d = opendir(name)) == NULL)
+		err(1, "FAIL: opendir %s", name);
+	errno = 0;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") != 0 &&
+		    strcmp(de->d_name, "..") != 0)
+			n++;
+		errno = 0;
+	}
+	if (errno != 0) {
+		warn("readdir %s", name);
+		n = -1;
+	}
+	closedir(d);
+	return n;
+}
+
+static int
+iszero(const char *p, size_t n)
+{
+	while (n-- > 0)
+		if (*p++ != 0)
+			return 0;
+	return 1;
+}
+
+/* ---- names ---- */
+
+static void
+t_rmdir(void)
+{
+	char name[64];
+	int i, n = count > 0 ? count : 2000;
+
+	must(mkdir("d", 0755), "mkdir d");
+	mkfile("d/f", 100, 1);
+	fails(rmdir("d"), ENOTEMPTY, "rmdir of a directory with a file");
+	ok(exists("d/f") && isfile("d/f", 100, 1), "file is still there");
+	must(unlink("d/f"), "unlink d/f");
+
+	must(mkdir("d/s", 0755), "mkdir d/s");
+	fails(rmdir("d"), ENOTEMPTY, "rmdir of a directory with a directory");
+	must(rmdir("d/s"), "rmdir d/s");
+
+	must(symlink("nowhere", "d/l"), "symlink");
+	fails(rmdir("d"), ENOTEMPTY, "rmdir of a directory with a symlink");
+	must(unlink("d/l"), "unlink d/l");
+
+	for (i = 0; i < n; i++) {
+		snprintf(name, sizeof(name), "d/file%d", i);
+		mkfile(name, 0, 0);
+	}
+	fails(rmdir("d"), ENOTEMPTY, "rmdir of a big directory");
+	ok(countdir("d") == n, "big directory is complete");
+	for (i = 0; i < n - 1; i++) {
+		snprintf(name, sizeof(name), "d/file%d", i);
+		must(unlink(name), name);
+	}
+	fails(rmdir("d"), ENOTEMPTY, "rmdir with one file left");
+	snprintf(name, sizeof(name), "d/file%d", n - 1);
+	must(unlink(name), name);
+	ok(rmdir("d") == 0, "rmdir once it is empty");
+	ok(!exists("d"), "directory is gone");
+	fails(rmdir("d"), ENOENT, "rmdir of a missing directory");
+	mkfile("f", 1, 1);
+	fails(rmdir("f"), ENOTDIR, "rmdir of a file");
+}
+
+static void
+t_rename(void)
+{
+	struct stat a, b;
+
+	mkfile("f1", 5000, 1);
+	mkfile("f2", 70000, 2);
+	ok(rename("f1", "f2") == 0, "rename file over file");
+	ok(!exists("f1") && isfile("f2", 5000, 1), "new name has the data");
+
+	must(mkdir("d1", 0755), "mkdir");
+	must(mkdir("d2", 0755), "mkdir");
+	must(mkdir("d3", 0755), "mkdir");
+	mkfile("d1/f", 10, 3);
+	mkfile("d2/f", 10, 4);
+	fails(rename("d1", "d2"), ENOTEMPTY, "rename dir over non-empty dir");
+	ok(isfile("d1/f", 10, 3) && isfile("d2/f", 10, 4), "both unharmed");
+	ok(rename("d1", "d3") == 0, "rename dir over empty dir");
+	ok(!exists("d1") && isfile("d3/f", 10, 3), "new name has the files");
+
+	fails(rename("f2", "d2"), EISDIR, "rename file over dir");
+	fails(rename("d2", "f2"), ENOTDIR, "rename dir over file");
+	fails(rename("nope", "f3"), ENOENT, "rename of a missing file");
+
+	/* .. must follow a directory that moves */
+	must(mkdir("p", 0755), "mkdir p");
+	must(rename("d3", "p/d3"), "rename d3 p/d3");
+	must(stat("p", &a), "stat p");
+	must(stat("p/d3/..", &b), "stat p/d3/..");
+	ok(a.st_ino == b.st_ino, ".. of a moved directory");
+	ok(isfile("p/d3/f", 10, 3), "file below a moved directory");
+
+	/* same file under two names: rename does nothing */
+	must(link("f2", "f3"), "link");
+	ok(rename("f2", "f3") == 0, "rename between links of one file");
+	ok(exists("f2") && exists("f3"), "both links remain");
+}
+
+/* separate, because getting it wrong loses the whole directory */
+static void
+t_renameloop(void)
+{
+	must(mkdir("a", 0755), "mkdir");
+	must(mkdir("a/b", 0755), "mkdir");
+	must(mkdir("a/b/c", 0755), "mkdir");
+	mkfile("a/f", 10, 1);
+	fails(rename("a", "a/x"), EINVAL, "rename dir into itself");
+	ok(exists("a/f"), "directory still reachable");
+	if (exists("a/b/c"))
+		fails(rename("a", "a/b/c/x"), EINVAL,
+		    "rename dir into its own subdirectory");
+	ok(exists("a/f"), "directory still reachable (2)");
+	fails(rename("a", "a/b/c"), EINVAL,
+	    "rename dir over an empty directory below it");
+	ok(exists("a/b/c"), "directory still reachable (3)");
+
+	/* these are fine */
+	must(mkdir("d", 0755), "mkdir");
+	must(rename("a/b/c", "c"), "rename up");
+	must(rename("a/b", "d/b"), "rename to another directory");
+	must(rename("a", "d/b/a"), "rename to another directory");
+	ok(exists("d/b/a/f"), "file is there after the moves");
+	must(rename("d/b/a", "c"), "rename over an empty directory");
+	ok(exists("c/f") && !exists("d/b/a"), "file is there (2)");
+	must(rename("c", "a"), "rename in place");
+	fails(rename("d", "d/b/x"), EINVAL, "still refused after the moves");
+}
+
+/*
+ * Two directories that move into each other at the same time: one has
+ * to lose, or both are out of reach.
+ */
+static void
+t_loopraceone(int me, int n)
+{
+	static const char *from[] = { "a", "b", "c" };
+	char to[16], back[16];
+	int i;
+
+	for (i = 0; i < n; i++) {
+		snprintf(to, sizeof(to), "%s/%s/x", from[(me + 1) % 3],
+		    i % 2 ? "s" : ".");
+		snprintf(back, sizeof(back), "%s", from[me]);
+		if (rename(from[me], to) == 0)
+			must(rename(to, back) == 0 || errno == ENOENT ||
+			    errno == ENOTDIR ? 0 : -1, "rename back");
+		else if (errno != EINVAL && errno != ENOENT)
+			err(1, "FAIL: rename %s %s", from[me], to);
+	}
+}
+
+static void
+t_looprace(void)
+{
+	static const char *d[] = { "a", "b", "c" };
+	char *argv[] = { ".", NULL };
+	FTS *fts;
+	FTSENT *e;
+	int i, st, marks, round, n = count > 0 ? count : 300;
+
+	for (round = 0; round < 20; round++) {
+		char name[16], s[16], m[16];
+
+		snprintf(name, sizeof(name), "r%d", round);
+		must(mkdir(name, 0755), "mkdir");
+		must(chdir(name), "chdir");
+		for (i = 0; i < 3; i++) {
+			must(mkdir(d[i], 0755), "mkdir");
+			snprintf(s, sizeof(s), "%s/s", d[i]);
+			must(mkdir(s, 0755), "mkdir");
+			snprintf(m, sizeof(m), "%s/mark", d[i]);
+			mkfile(m, 1, 1);
+		}
+		for (i = 0; i < 3; i++) {
+			switch (fork()) {
+			case -1:
+				err(1, "fork");
+			case 0:
+				t_loopraceone(i, n);
+				_exit(0);
+			}
+		}
+		for (i = 0; i < 3; i++)
+			if (wait(&st) == -1 || st != 0)
+				ok(0, "a process failed");
+		marks = 0;
+		if ((fts = fts_open(argv, FTS_PHYSICAL | FTS_NOCHDIR, NULL)) ==
+		    NULL)
+			err(1, "fts_open");
+		while ((e = fts_read(fts)) != NULL)
+			marks += strcmp(e->fts_name, "mark") == 0;
+		fts_close(fts);
+		ok(marks == 3, "round %d: %d of 3 directories reachable",
+		    round, marks);
+		must(chdir(".."), "chdir");
+	}
+}
+
+/* The inode number of a name, 0 if there is none. */
+static ino_t
+inum(const char *name)
+{
+	struct stat sb;
+
+	if (stat(name, &sb) == 0)
+		return sb.st_ino;
+	if (errno != ENOENT)
+		err(1, "FAIL: stat %s", name);
+	return 0;
+}
+
+static ino_t
+newfile(const char *name)
+{
+	struct stat sb;
+	int fd;
+
+	fd = must(open(name, O_WRONLY | O_CREAT | O_EXCL, 0644), name);
+	must(fstat(fd, &sb), "fstat");
+	must(close(fd), "close");
+	return sb.st_ino;
+}
+
+/* Twice: the first one may put a wrong answer in the name cache. */
+static void
+isino(const char *name, ino_t want, const char *what)
+{
+	ino_t a = inum(name), b = inum(name);
+
+	if (a != want || b != want)
+		errx(1, "FAIL: after %s: %s is %llu, then %llu, expected %llu",
+		    what, name, (unsigned long long)a, (unsigned long long)b,
+		    (unsigned long long)want);
+}
+
+/*
+ * Every way to change a name, each after the old state was looked up, in
+ * the directory p. With others looking up the same names all the time.
+ */
+static void
+nameround(const char *p)
+{
+	char f[32], g[32], d[32], df[32], e[32], ef[32], up[32], dup[32];
+	char cwd[PATH_MAX];
+	ino_t i, j, k;
+
+	snprintf(f, sizeof(f), "%s/f", p);
+	snprintf(g, sizeof(g), "%s/g", p);
+	snprintf(d, sizeof(d), "%s/d", p);
+	snprintf(df, sizeof(df), "%s/d/f", p);
+	snprintf(dup, sizeof(dup), "%s/d/..", p);
+	snprintf(e, sizeof(e), "%s/e", p);
+	snprintf(ef, sizeof(ef), "%s/e/d", p);
+	snprintf(up, sizeof(up), "%s/e/d/..", p);
+
+	isino(f, 0, "the last round");
+	i = newfile(f);
+	isino(f, i, "create");
+	isino(g, 0, "the last round");
+	must(link(f, g), "link");
+	isino(g, i, "link");
+	must(unlink(f), "unlink");
+	isino(f, 0, "unlink of a link");
+	isino(g, i, "unlink of the other link");
+	must(rename(g, f), "rename");
+	isino(g, 0, "rename");
+	isino(f, i, "rename");
+	j = newfile(g);
+	isino(g, j, "create");
+	must(rename(g, f), "rename over");
+	isino(f, j, "rename over");
+	isino(g, 0, "rename over");
+	must(unlink(f), "unlink");
+	isino(f, 0, "unlink");
+	must(symlink("nothing", f), "symlink");
+	isino(f, 0, "symlink to nothing");
+	must(unlink(f), "unlink");
+
+	isino(df, 0, "the last round");
+	must(mkdir(d, 0755), "mkdir");
+	isino(df, 0, "mkdir");
+	i = newfile(df);
+	isino(df, i, "create in a new directory");
+	isino(dup, inum(p), "mkdir");
+	must(mkdir(e, 0755), "mkdir");
+	isino(ef, 0, "mkdir");
+	k = inum(d);
+	must(rename(d, ef), "rename a directory");
+	isino(d, 0, "rename a directory");
+	isino(df, 0, "rename of the directory above");
+	isino(ef, k, "rename a directory");
+	isino(up, inum(e), "rename a directory, its ..");
+	must(chdir(ef), "chdir");
+	if (getcwd(cwd, sizeof(cwd)) == NULL ||
+	    strlen(cwd) < strlen(ef) ||
+	    strcmp(cwd + strlen(cwd) - strlen(ef), ef) != 0)
+		errx(1, "FAIL: getcwd in %s: %s", ef, cwd);
+	isino("f", i, "chdir");
+	must(unlink("f"), "unlink");
+	isino("f", 0, "unlink");
+	must(chdir("../../.."), "chdir");
+	isino(ef, k, "chdir back");
+	must(rmdir(ef), "rmdir");
+	isino(ef, 0, "rmdir");
+	/* the same name again must not bring back what was in it */
+	must(mkdir(d, 0755), "mkdir");
+	isino(df, 0, "rmdir and mkdir");
+	must(rename(d, e), "rename over a directory");
+	isino(d, 0, "rename over a directory");
+	must(rmdir(e), "rmdir");
+	isino(e, 0, "rmdir");
+}
+
+static void
+t_namecache(void)
+{
+	static const char *names[] = { "f", "g", "d", "e", "d/f", "e/d",
+	    "e/d/f", "d/..", "e/d/.." };
+	char name[32], p[8];
+	struct stat sb;
+	pid_t look[6];
+	int c, i, st, n = count > 0 ? count : 1500;
+
+	must(mkdir("p", 0755), "mkdir");
+	nameround("p");			/* alone */
+	nameround("p");
+
+	for (c = 0; c < 3; c++) {
+		snprintf(p, sizeof(p), "p%d", c);
+		must(mkdir(p, 0755), "mkdir");
+	}
+	for (c = 0; c < 6; c++) {
+		switch (look[c] = fork()) {
+		case -1:
+			err(1, "fork");
+		case 0:
+			srnd(seed * 100 + c);
+			for (;;) {
+				snprintf(name, sizeof(name), "p%d/%s", c % 3,
+				    names[rnd(sizeof(names) / sizeof(names[0]))]);
+				if (stat(name, &sb) == -1 && errno != ENOENT)
+					err(1, "FAIL: stat %s", name);
+			}
+		}
+	}
+	for (c = 0; c < 3; c++) {
+		switch (fork()) {
+		case -1:
+			err(1, "fork");
+		case 0:
+			snprintf(p, sizeof(p), "p%d", c);
+			for (i = 0; i < n; i++)
+				nameround(p);
+			_exit(0);
+		}
+	}
+	for (c = 0; c < 3; c++)
+		if (wait(&st) == -1 || st != 0)
+			ok(0, "a process failed");
+	for (c = 0; c < 6; c++) {
+		kill(look[c], SIGKILL);
+		waitpid(look[c], NULL, 0);
+	}
+}
+
+static void
+t_link(void)
+{
+	struct stat a, b;
+	char name[64];
+	int i, n = 50;
+
+	mkfile("f", 40000, 1);
+	must(link("f", "g"), "link f g");
+	must(stat("f", &a), "stat");
+	must(stat("g", &b), "stat");
+	ok(a.st_ino == b.st_ino && a.st_nlink == 2 && b.st_nlink == 2,
+	    "two links, one file");
+	fails(link("f", "g"), EEXIST, "link over an existing name");
+	must(chmod("g", 0600), "chmod");
+	must(truncate("g", 2 * BLK), "truncate");
+	must(stat("f", &a), "stat");
+	ok((a.st_mode & 07777) == 0600 && a.st_size == 2 * BLK,
+	    "change made through one name shows in the other");
+	must(unlink("f"), "unlink the first name");
+	ok(isfile("g", 2 * BLK, 1), "data is still there");
+	must(stat("g", &a), "stat");
+	ok(a.st_nlink == 1, "link count back to 1");
+
+	must(mkdir("d", 0755), "mkdir");
+	for (i = 0; i < n; i++) {
+		snprintf(name, sizeof(name), "d/l%d", i);
+		must(link("g", name), name);
+	}
+	must(unlink("g"), "unlink");
+	for (i = 0; i < n - 1; i++) {
+		snprintf(name, sizeof(name), "d/l%d", i);
+		must(unlink(name), name);
+	}
+	snprintf(name, sizeof(name), "d/l%d", n - 1);
+	ok(isfile(name, 2 * BLK, 1), "last link still has the data");
+	fails(link("d", "e"), EPERM, "link of a directory");
+}
+
+static void
+t_names(void)
+{
+	char longname[NAME_MAX + 2], target[PATH_MAX], buf[PATH_MAX];
+	static const int len[] = { 1, 1023, 4096, 0 };
+	ssize_t r;
+	int i, fd;
+
+	memset(longname, 'n', sizeof(longname));
+	longname[NAME_MAX] = '\0';
+	fd = open(longname, O_WRONLY | O_CREAT, 0644);
+	ok(fd != -1, "name of %d bytes: %s", NAME_MAX,
+	    fd == -1 ? strerror(errno) : "");
+	if (fd != -1)
+		close(fd);
+	longname[NAME_MAX] = 'n';
+	longname[NAME_MAX + 1] = '\0';
+	fails(open(longname, O_WRONLY | O_CREAT, 0644), ENAMETOOLONG,
+	    "name that is too long");
+	errno = 0;
+	ok(pathconf(".", _PC_NAME_MAX) > 0, "pathconf(_PC_NAME_MAX): %s",
+	    strerror(errno));
+
+	for (i = 0; len[i] != 0; i++) {
+		if (len[i] >= PATH_MAX)
+			continue;
+		memset(target, 't', len[i]);
+		target[len[i]] = '\0';
+		unlink("l");
+		must(symlink(target, "l"), "symlink");
+		r = readlink("l", buf, sizeof(buf));
+		ok(r == len[i] && memcmp(buf, target, r) == 0,
+		    "symlink to a name of %d bytes", len[i]);
+	}
+	must(mkfifo("fifo", 0644), "mkfifo");
+	ok(exists("fifo"), "fifo");
+}
+
+/* ---- directories ---- */
+
+static void
+t_readdir(void)
+{
+	struct dirent *de;
+	char name[64], *seen;
+	DIR *d;
+	int i, x, n = count > 0 ? count : 5000, bad = 0;
+
+	if ((seen = calloc(n, 1)) == NULL)
+		err(1, "calloc");
+	for (i = 0; i < n; i++) {
+		snprintf(name, sizeof(name), "a_fairly_long_name.%d", i);
+		mkfile(name, 0, 0);
+	}
+	if ((d = opendir(".")) == NULL)
+		err(1, "FAIL: opendir");
+	while ((de = readdir(d)) != NULL) {
+		if (sscanf(de->d_name, "a_fairly_long_name.%d", &x) != 1)
+			continue;
+		if (x < 0 || x >= n || seen[x]++)
+			bad++;
+	}
+	for (i = 0; i < n; i++)
+		if (!seen[i])
+			bad++;
+	ok(bad == 0, "every entry once: %d missing or repeated", bad);
+
+	rewinddir(d);
+	for (i = 0; (de = readdir(d)) != NULL; i++)
+		;
+	ok(i >= n, "rewinddir: %d entries of %d", i, n);
+
+	/* what rm -r does: delete while reading */
+	rewinddir(d);
+	while ((de = readdir(d)) != NULL)
+		if (strncmp(de->d_name, "a_f", 3) == 0)
+			must(unlink(de->d_name), de->d_name);
+	closedir(d);
+	ok(countdir(".") == 0, "unlink while reading: %d left", countdir("."));
+	free(seen);
+}
+
+/* two programs reading one directory at the same time */
+static void
+t_readdir2(void)
+{
+	char name[64];
+	DIR *a, *b;
+	int i, na = 0, nb = 0, ea, eb, n = 10000;
+
+	for (i = 0; i < n; i++) {
+		snprintf(name, sizeof(name), "a_fairly_long_name.%d", i);
+		mkfile(name, 0, 0);
+	}
+	if ((a = opendir(".")) == NULL)
+		err(1, "FAIL: opendir");
+	for (i = 0; i < 10 && readdir(a) != NULL; i++)
+		na++;
+	if ((b = opendir(".")) == NULL)
+		err(1, "FAIL: opendir");
+	errno = 0;
+	while (readdir(b) != NULL)
+		nb++;
+	eb = errno;
+	errno = 0;
+	while (readdir(a) != NULL)
+		na++;
+	ea = errno;
+	ok(nb >= n, "second reader: %d of %d entries: %s", nb, n, strerror(eb));
+	ok(na >= n, "first reader: %d of %d entries: %s", na, n, strerror(ea));
+	closedir(a);
+	closedir(b);
+}
+
+/* ---- file contents ---- */
+
+static void
+t_truncate(void)
+{
+	static const off_t sizes[] = { 0, 1, 100, BLK - 1, BLK, BLK + 1,
+	    3 * BLK, 3 * BLK + 77, 20 * BLK };
+	char *buf;
+	struct stat st;
+	size_t i;
+	int fd;
+
+	if ((buf = malloc(64 * BLK)) == NULL)
+		err(1, "malloc");
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		mkfile("f", 10 * BLK + 123, 1);
+		must(truncate("f", sizes[i]), "truncate");
+		must(stat("f", &st), "stat");
+		ok(st.st_size == sizes[i], "truncate to %lld",
+		    (long long)sizes[i]);
+		if (sizes[i] <= 10 * BLK + 123)
+			ok(isfile("f", sizes[i], 1), "data after truncate to "
+			    "%lld", (long long)sizes[i]);
+	}
+	/* open with O_TRUNC, then write right away, many times */
+	for (i = 0; i < 200; i++) {
+		mkfile("t", 5 * BLK + i, i);
+		if (!isfile("t", 5 * BLK + i, i)) {
+			ok(0, "O_TRUNC and rewrite, round %zu", i);
+			break;
+		}
+	}
+	/* a hole made by growing a file reads as zeros */
+	mkfile("g", BLK, 1);
+	must(truncate("g", 30 * BLK), "truncate");
+	fd = must(open("g", O_RDONLY), "open");
+	ok(pread(fd, buf, 29 * BLK, BLK) == 29 * BLK && iszero(buf, 29 * BLK),
+	    "grown part is zero");
+	close(fd);
+	free(buf);
+}
+
+/* old data must not come back when a file is cut short and then grows */
+static void
+t_staletail(void)
+{
+	char buf[BLK];
+	int fd;
+
+	mkfile("f", BLK, 1);
+	must(truncate("f", 100), "truncate");
+	must(truncate("f", BLK), "truncate");
+	fd = must(open("f", O_RDWR), "open");
+	must(pread(fd, buf, BLK, 0), "pread");
+	ok(iszero(buf + 100, BLK - 100), "cut to 100 bytes, then grown: "
+	    "new part is zero");
+	close(fd);
+
+	mkfile("f", BLK, 1);
+	fd = must(open("f", O_RDWR), "open");
+	must(ftruncate(fd, 100), "ftruncate");
+	xwrite(fd, "x", 1, 5000);
+	must(pread(fd, buf, 5000, 0), "pread");
+	ok(iszero(buf + 100, 4900), "cut to 100 bytes, then written at 5000: "
+	    "gap is zero");
+	close(fd);
+
+	/* the new end is in another block, and the old one in a later one */
+	mkfile("f", 3 * BLK, 1);
+	fd = must(open("f", O_RDWR), "open");
+	must(ftruncate(fd, BLK + 100), "ftruncate");
+	xwrite(fd, "x", 1, 5 * BLK);
+	must(pread(fd, buf, BLK, BLK), "pread");
+	ok(iszero(buf + 100, BLK - 100), "cut, then written 4 blocks on: "
+	    "gap is zero");
+	must(pread(fd, buf, BLK, 2 * BLK), "pread");
+	ok(iszero(buf, BLK), "cut, then written 4 blocks on: "
+	    "block that was cut off is zero");
+	close(fd);
+}
+
+static void
+t_sparse(void)
+{
+	static const off_t off[] = { 0, 5 * BLK + 17, 1LL << 30,
+	    (1LL << 32) + 5 };
+	char buf[300], in[300], z[BLK];
+	struct stat st;
+	size_t i, n = sizeof(off) / sizeof(off[0]);
+	int fd;
+
+	fd = must(open("f", O_RDWR | O_CREAT, 0644), "open");
+	for (i = 0; i < n; i++) {
+		pattern(buf, sizeof(buf), off[i], 5);
+		xwrite(fd, buf, sizeof(buf), off[i]);
+	}
+	for (i = 0; i < n; i++) {
+		pattern(buf, sizeof(buf), off[i], 5);
+		ok(pread(fd, in, sizeof(in), off[i]) == sizeof(in) &&
+		    memcmp(in, buf, sizeof(in)) == 0, "data at %lld",
+		    (long long)off[i]);
+	}
+	ok(pread(fd, z, BLK, 1LL << 31) == BLK && iszero(z, BLK),
+	    "hole reads as zeros");
+	must(fstat(fd, &st), "fstat");
+	ok(st.st_size == off[n - 1] + (off_t)sizeof(buf), "size");
+	must(ftruncate(fd, 1LL << 30), "ftruncate");
+	close(fd);
+	must(unlink("f"), "unlink");
+	mkfile("g", 10, 1);
+	must(truncate("g", 0), "truncate after the unlink");
+}
+
+/* temporary files: open, unlink, keep using it */
+static void
+t_unlinked(void)
+{
+	char buf[2 * BLK], in[2 * BLK], *p;
+	struct stat st;
+	int fd, i;
+
+	mkfile("f", 2 * BLK, 1);
+	fd = must(open("f", O_RDWR), "open");
+	must(unlink("f"), "unlink");
+	sync();
+	usleep(500000);			/* let the blocks be freed */
+	pattern(buf, sizeof(buf), 0, 1);
+	memset(in, 0, sizeof(in));
+	ok(pread(fd, in, sizeof(in), 0) == sizeof(in) &&
+	    memcmp(buf, in, sizeof(in)) == 0, "read after unlink");
+	errno = 0;
+	ok(pwrite(fd, buf, 100, 0) == 100, "write after unlink: %s",
+	    strerror(errno));
+	errno = 0;
+	ok(ftruncate(fd, 10) == 0, "ftruncate after unlink: %s",
+	    strerror(errno));
+	ok(fstat(fd, &st) == 0 && st.st_nlink == 0, "link count is 0");
+	close(fd);
+
+	/* the same for a file that loses its name to a rename */
+	mkfile("a", 2 * BLK, 1);
+	mkfile("b", 10, 2);
+	fd = must(open("a", O_RDONLY), "open");
+	must(rename("b", "a"), "rename");
+	sync();
+	usleep(500000);
+	memset(in, 0, sizeof(in));
+	ok(pread(fd, in, sizeof(in), 0) == sizeof(in) &&
+	    memcmp(buf, in, sizeof(in)) == 0, "read after being replaced");
+	close(fd);
+
+	/* one that grows after it is deleted, like a temporary file */
+	fd = must(open("c", O_RDWR | O_CREAT, 0644), "open");
+	must(unlink("c"), "unlink");
+	for (i = 0; i < 200; i++) {
+		pattern(buf, BLK, i * BLK, 3);
+		xwrite(fd, buf, BLK, i * BLK);
+	}
+	sync();
+	for (i = 0; i < 200; i++) {
+		pattern(buf, BLK, i * BLK, 3);
+		if (pread(fd, in, BLK, i * BLK) != BLK ||
+		    memcmp(buf, in, BLK) != 0)
+			break;
+	}
+	ok(i == 200, "grown after unlink: block %d", i);
+	ok(fstat(fd, &st) == 0 && st.st_size == 200 * BLK, "its size");
+	close(fd);
+
+	/* a mapping keeps it too */
+	mkfile("m", 2 * BLK, 4);
+	fd = must(open("m", O_RDONLY), "open");
+	if ((p = mmap(NULL, 2 * BLK, PROT_READ, MAP_SHARED, fd, 0)) ==
+	    MAP_FAILED)
+		err(1, "FAIL: mmap");
+	close(fd);
+	must(unlink("m"), "unlink");
+	sync();
+	usleep(500000);
+	pattern(buf, sizeof(buf), 0, 4);
+	ok(memcmp(p, buf, sizeof(buf)) == 0, "mapping of a deleted file");
+	munmap(p, 2 * BLK);
+
+	/* with two names, only the last one counts */
+	mkfile("h1", 2 * BLK, 5);
+	must(link("h1", "h2"), "link");
+	fd = must(open("h1", O_RDWR), "open");
+	must(unlink("h1"), "unlink");
+	ok(fstat(fd, &st) == 0 && st.st_nlink == 1, "link count is 1");
+	must(unlink("h2"), "unlink");
+	ok(fstat(fd, &st) == 0 && st.st_nlink == 0, "link count is 0");
+	sync();
+	pattern(buf, sizeof(buf), 0, 5);
+	ok(pread(fd, in, sizeof(in), 0) == sizeof(in) &&
+	    memcmp(buf, in, sizeof(in)) == 0, "read, both names deleted");
+	ok(fchmod(fd, 0600) == 0, "fchmod after unlink");
+	close(fd);
+}
+
+/*
+ * Some make, replace and delete files while others open and read them.
+ * A file that can be opened must be complete.
+ */
+static void
+t_openrace(void)
+{
+	char name[16], tmp[16], *buf, *want;
+	int p, i, fd, st, op, n = count > 0 ? count : 4000;
+	size_t len = 3 * BLK;
+
+	mkfile("always", len, 1);
+	for (p = 0; p < 6; p++) {
+		switch (fork()) {
+		case -1:
+			err(1, "fork");
+		case 0:
+			break;
+		default:
+			continue;
+		}
+		srnd(seed * 100 + p);
+		if ((buf = malloc(len)) == NULL || (want = malloc(len)) == NULL)
+			err(1, "malloc");
+		snprintf(tmp, sizeof(tmp), "tmp%d", p);
+		for (i = 0; i < n; i++) {
+			snprintf(name, sizeof(name), "f%u", rnd(4));
+			op = p < 3 ? rnd(3) : 3;
+			if (op == 0)
+				strlcpy(name, "always", sizeof(name));
+			if (op < 2) {
+				mkfile(tmp, len, rnd(200));
+				if (rename(tmp, name) == -1)
+					err(1, "FAIL: rename");
+			} else if (op == 2) {
+				if (unlink(name) == -1 && errno != ENOENT)
+					err(1, "FAIL: unlink");
+			} else {
+				/* "always" is replaced, but never deleted */
+				if (rnd(3) == 0)
+					strlcpy(name, "always", sizeof(name));
+				if ((fd = open(name, O_RDONLY)) == -1) {
+					if (errno == ENOENT && name[0] == 'f')
+						continue;
+					err(1, "FAIL: open");
+				}
+				if (rnd(4) == 0)
+					usleep(rnd(20000));
+				if (read(fd, buf, len) != (ssize_t)len)
+					errx(1, "FAIL: short read");
+				/* the seed follows from the first byte */
+				for (st = 0; st < 256; st++)
+					if ((char)(st * 13) == buf[0])
+						break;
+				pattern(want, len, 0, st);
+				if (memcmp(buf, want, len) != 0)
+					errx(1, "FAIL: wrong data");
+				close(fd);
+			}
+		}
+		_exit(0);
+	}
+	for (p = 0; p < 6; p++)
+		if (wait(&st) == -1 || st != 0)
+			ok(0, "a process failed");
+}
+
+static void
+t_append(void)
+{
+	char rec[64], *seen;
+	int fd, i, p, np = 4, n = 500, st, bad = 0;
+	struct stat sb;
+
+	for (p = 0; p < np; p++) {
+		switch (fork()) {
+		case -1:
+			err(1, "fork");
+		case 0:
+			fd = must(open("log", O_WRONLY | O_CREAT | O_APPEND,
+			    0644), "open");
+			for (i = 0; i < n; i++) {
+				memset(rec, '.', sizeof(rec));
+				snprintf(rec, sizeof(rec), "%d", p * n + i);
+				if (write(fd, rec, sizeof(rec)) != sizeof(rec))
+					err(1, "FAIL: write");
+			}
+			_exit(0);
+		}
+	}
+	for (p = 0; p < np; p++)
+		if (wait(&st) == -1 || st != 0)
+			ok(0, "writer failed");
+	must(stat("log", &sb), "stat");
+	ok(sb.st_size == (off_t)(np * n * sizeof(rec)),
+	    "size %lld after %d appends", (long long)sb.st_size, np * n);
+	if ((seen = calloc(np * n, 1)) == NULL)
+		err(1, "calloc");
+	fd = must(open("log", O_RDONLY), "open");
+	while (read(fd, rec, sizeof(rec)) == sizeof(rec)) {
+		i = atoi(rec);
+		if (i < 0 || i >= np * n || seen[i]++)
+			bad++;
+	}
+	ok(bad == 0, "every record once");
+	close(fd);
+	free(seen);
+}
+
+/* a file that was mapped, is rewritten, and is then mapped again */
+static void
+t_mmap(void)
+{
+	char *p, *buf;
+	int fd, i;
+	size_t len = 4 * BLK;
+
+	if ((buf = malloc(2 * len)) == NULL)
+		err(1, "malloc");
+	fd = must(open("f", O_RDWR | O_CREAT, 0644), "open");
+	for (i = 0; i < 4; i++) {
+		pattern(buf, len, 0, i);
+		xwrite(fd, buf, len, 0);
+		if ((p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0)) ==
+		    MAP_FAILED)
+			err(1, "FAIL: mmap");
+		ok(memcmp(p, buf, len) == 0, "mapping shows write number %d",
+		    i + 1);
+		munmap(p, len);
+	}
+	/* now a longer file: the new part must be there too */
+	pattern(buf, 2 * len, 0, 9);
+	xwrite(fd, buf, 2 * len, 0);
+	if ((p = mmap(NULL, 2 * len, PROT_READ, MAP_SHARED, fd, 0)) ==
+	    MAP_FAILED)
+		err(1, "FAIL: mmap");
+	ok(memcmp(p, buf, len) == 0, "mapping of a longer file, old part");
+	switch (fork()) {		/* this may be a SIGBUS */
+	case -1:
+		err(1, "fork");
+	case 0:
+		_exit(memcmp(p + len, buf + len, len) != 0);
+	}
+	must(wait(&i), "wait");
+	ok(i == 0, "mapping of a longer file, new part: %s",
+	    WIFSIGNALED(i) ? strsignal(WTERMSIG(i)) : "contents");
+	munmap(p, 2 * len);
+
+	/* store through a mapping, read with read */
+	if ((p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) ==
+	    MAP_FAILED)
+		err(1, "FAIL: mmap");
+	pattern(p, len, 0, 77);
+	must(msync(p, len, MS_SYNC), "msync");
+	must(munmap(p, len), "munmap");
+	must(pread(fd, buf, len, 0), "pread");
+	if ((p = malloc(len)) == NULL)
+		err(1, "malloc");
+	pattern(p, len, 0, 77);
+	ok(memcmp(p, buf, len) == 0, "read shows a store through a mapping");
+	close(fd);
+}
+
+/* replace a program, then run it */
+static void
+t_exec(void)
+{
+	char out[64];
+	FILE *f;
+	int i;
+
+	must(system("cp /usr/bin/true prog && ./prog"), "system");
+	for (i = 0; i < 3; i++) {
+		ok(system("cat /usr/bin/true >prog && ./prog") == 0,
+		    "run true");
+		ok(system("cat /bin/echo >prog") == 0, "cat");
+		if ((f = popen("./prog hello 2>&1", "r")) == NULL)
+			err(1, "popen");
+		out[0] = '\0';
+		fgets(out, sizeof(out), f);
+		pclose(f);
+		ok(strcmp(out, "hello\n") == 0, "run echo: \"%.*s\"",
+		    (int)strcspn(out, "\n"), out);
+	}
+
+	/* deleted while it runs: the rest of it is still read from the file */
+	ok(system("cp /usr/bin/perl big && "
+	    "{ ./big -e 'sleep 2; require POSIX; print sin(1) > 0 ? "
+	    "\"fine\\n\" : \"\"' >out & } && sleep 1 && rm big && sync && "
+	    "wait $! && grep -q fine out") == 0, "program deleted while it runs");
+
+	/* and nobody may write to it then */
+	ok(system("cp /bin/sleep s && { ./s 2 & } && sleep 1 && "
+	    "! (echo x >s) 2>/dev/null; r=$?; wait; exit $r") == 0,
+	    "write to a running program is refused");
+}
+
+static void
+t_attr(void)
+{
+	struct timespec ts[2] = { { 1000000000, 123456789 }, { 2000000000, 5 } };
+	struct stat a, b;
+
+	mkfile("f", 10, 1);
+	must(utimensat(AT_FDCWD, "f", ts, 0), "utimensat");
+	must(stat("f", &a), "stat");
+	ok(a.st_atim.tv_sec == ts[0].tv_sec && a.st_mtim.tv_sec ==
+	    ts[1].tv_sec, "times are kept");
+	must(chmod("f", 04751), "chmod");
+	must(stat("f", &a), "stat");
+	ok((a.st_mode & 07777) == 04751, "mode is kept");
+	must(mkdir("d", 0755), "mkdir");
+	must(utimensat(AT_FDCWD, "d", ts, 0), "utimensat");
+	mkfile("d/f", 1, 1);
+	must(stat("d", &a), "stat");
+	ok(a.st_mtim.tv_sec != ts[1].tv_sec,
+	    "making a file changes the directory's mtime");
+	must(utimensat(AT_FDCWD, "d", ts, 0), "utimensat");
+	must(unlink("d/f"), "unlink");
+	must(stat("d", &a), "stat");
+	ok(a.st_mtim.tv_sec != ts[1].tv_sec,
+	    "removing a file changes the directory's mtime");
+	mkfile("g", 1, 1);
+	must(stat("f", &a), "stat");
+	must(stat("g", &b), "stat");
+	ok(a.st_ino != b.st_ino, "inode numbers differ");
+	must(stat(".", &b), "stat");
+	ok(a.st_dev == b.st_dev, "device numbers agree");
+}
+
+/* file flags must either work or be refused, not be ignored */
+static void
+t_chflags(void)
+{
+	struct stat st;
+
+	mkfile("f", 10, 1);
+	if (chflags("f", UF_NODUMP) == -1) {
+		ok(errno == EOPNOTSUPP, "chflags: %s", strerror(errno));
+		return;
+	}
+	must(stat("f", &st), "stat");
+	ok(st.st_flags == UF_NODUMP, "chflags works but the flag is not set");
+	must(chflags("f", 0), "chflags");
+}
+
+/*
+ * Random operations on one file, compared with a copy in memory.
+ * With "tail" the file may be cut in the middle of a block and then
+ * grow again, see staletail.
+ */
+static void
+dofsx(int tail)
+{
+	size_t max = 40 * BLK, size = 0, off, len, cut;
+	char *mem, *buf;
+	int fd, i, op = 0, n = count > 0 ? count : 20000;
+
+	srnd(seed);
+	if ((mem = calloc(max, 1)) == NULL || (buf = malloc(max)) == NULL)
+		err(1, "malloc");
+	fd = must(open("f", O_RDWR | O_CREAT, 0644), "open");
+	for (i = 0; i < n; i++) {
+		off = rnd(max);
+		len = rnd(4) == 0 ? rnd(8 * BLK) + 1 : rnd(5000) + 1;
+		if (off + len > max)
+			len = max - off;
+		switch (op = rnd(10)) {
+		case 0: case 1: case 2: case 3:
+			pattern(mem + off, len, off, i);
+			xwrite(fd, mem + off, len, off);
+			if (off + len > size)
+				size = off + len;
+			break;
+		case 4:
+			cut = rnd(max);
+			if (!tail && cut < size)
+				cut -= cut % BLK;
+			if (cut < size)
+				memset(mem + cut, 0, size - cut);
+			must(ftruncate(fd, cut), "ftruncate");
+			size = cut;
+			break;
+		case 5:
+			if (rnd(10) == 0)
+				must(fsync(fd), "fsync");
+			close(fd);
+			fd = must(open("f", O_RDWR), "open");
+			break;
+		default:
+			if (off >= size)
+				break;
+			if (off + len > size)
+				len = size - off;
+			if (pread(fd, buf, len, off) != (ssize_t)len)
+				err(1, "FAIL: op %d: pread %zu at %zu of %zu",
+				    i, len, off, size);
+			if (memcmp(buf, mem + off, len) == 0)
+				break;
+			while (*buf == mem[off])
+				buf++, off++;
+			errx(1, "FAIL: op %d (seed %u): wrong data at %zu, "
+			    "size %zu", i, seed, off, size);
+		}
+	}
+	if (pread(fd, buf, max, 0) != (ssize_t)size ||
+	    memcmp(buf, mem, size) != 0)
+		ok(0, "final contents");
+	close(fd);
+	free(mem);
+	free(buf);
+}
+
+static void
+t_fsx(void)
+{
+	dofsx(0);
+}
+
+static void
+t_fsxtail(void)
+{
+	dofsx(1);
+}
+
+/*
+ * Random operations on a tree of files.  The same calls are made on a
+ * model in memory; with doit == 0 only on that.
+ */
+#define NDIR	60
+#define NFIL	600
+
+static struct tdir {
+	int	used, up, gen;
+} tdir[NDIR];
+static struct tfil {
+	int	used, dir, gen, ino;
+} tfil[NFIL];
+static struct tino {
+	int	nlink, len, seed;
+} *tino;
+static int	nino, gen;
+
+static void
+dpath(int d, char *buf, size_t n)
+{
+	char name[32];
+
+	if (d == 0) {
+		strlcpy(buf, ".", n);
+		return;
+	}
+	dpath(tdir[d].up, buf, n);
+	snprintf(name, sizeof(name), "/d%d.%d", d, tdir[d].gen);
+	if (strlcat(buf, name, n) >= n)
+		errx(1, "path too long");
+}
+
+static void
+fpath(int f, char *buf, size_t n)
+{
+	char name[64];
+
+	dpath(tfil[f].dir, buf, n);
+	snprintf(name, sizeof(name), "/file_number_%d.%d", f, tfil[f].gen);
+	if (strlcat(buf, name, n) >= n)
+		errx(1, "path too long");
+}
+
+static int
+rnddir(void)
+{
+	int d;
+
+	do
+		d = rnd(NDIR);
+	while (!tdir[d].used);
+	return d;
+}
+
+static int
+dempty(int d)
+{
+	int i;
+
+	for (i = 1; i < NDIR; i++)
+		if (tdir[i].used && tdir[i].up == d)
+			return 0;
+	for (i = 0; i < NFIL; i++)
+		if (tfil[i].used && tfil[i].dir == d)
+			return 0;
+	return 1;
+}
+
+static int
+ddepth(int d, int below)
+{
+	int n;
+
+	for (n = 0; d != 0; d = tdir[d].up, n++)
+		if (d == below)
+			return -1;
+	return n;
+}
+
+static void
+treeop(int doit)
+{
+	char a[PATH_MAX], b[PATH_MAX], *buf;
+	struct tfil *fp;
+	struct tino *ip;
+	int d, f, g, fd, n, op;
+
+	op = rnd(100);
+	f = rnd(NFIL);
+	fp = &tfil[f];
+	if (op < 45) {			/* create, or write over */
+		if (!fp->used) {
+			fp->used = 1;
+			fp->dir = rnddir();
+			fp->gen = gen++;
+			fp->ino = nino++;
+			tino[fp->ino].nlink = 1;
+		}
+		ip = &tino[fp->ino];
+		ip->seed = rnd(1000);
+		ip->len = rnd(8) == 0 ? rnd(6 * BLK) : rnd(3000);
+		if (doit) {
+			fpath(f, a, sizeof(a));
+			mkfile(a, ip->len, ip->seed);
+		}
+	} else if (op < 55) {		/* append */
+		if (!fp->used)
+			return;
+		ip = &tino[fp->ino];
+		n = rnd(5000) + 1;
+		if (doit) {
+			fpath(f, a, sizeof(a));
+			if ((buf = malloc(n)) == NULL)
+				err(1, "malloc");
+			pattern(buf, n, ip->len, ip->seed);
+			fd = must(open(a, O_WRONLY | O_APPEND), a);
+			if (write(fd, buf, n) != n)
+				err(1, "FAIL: append %s", a);
+			close(fd);
+			free(buf);
+		}
+		ip->len += n;
+	} else if (op < 68) {		/* unlink */
+		if (!fp->used)
+			return;
+		if (doit) {
+			fpath(f, a, sizeof(a));
+			must(unlink(a), a);
+		}
+		fp->used = 0;
+		tino[fp->ino].nlink--;
+	} else if (op < 78) {		/* rename, maybe over another file */
+		if (!fp->used)
+			return;
+		if (doit)
+			fpath(f, a, sizeof(a));
+		g = rnd(NFIL);
+		if (g != f && tfil[g].used && tfil[g].ino != fp->ino) {
+			if (doit) {
+				fpath(g, b, sizeof(b));
+				must(rename(a, b), a);
+			}
+			tino[tfil[g].ino].nlink--;
+			tfil[g].ino = fp->ino;
+			fp->used = 0;
+		} else {
+			fp->dir = rnddir();
+			fp->gen = gen++;
+			if (doit) {
+				fpath(f, b, sizeof(b));
+				must(rename(a, b), a);
+			}
+		}
+	} else if (op < 84) {		/* link */
+		g = rnd(NFIL);
+		if (!fp->used || tfil[g].used)
+			return;
+		tfil[g] = *fp;
+		tfil[g].dir = rnddir();
+		tfil[g].gen = gen++;
+		tino[fp->ino].nlink++;
+		if (doit) {
+			fpath(f, a, sizeof(a));
+			fpath(g, b, sizeof(b));
+			must(link(a, b), b);
+		}
+	} else if (op < 91) {		/* mkdir */
+		d = rnd(NDIR);
+		if (tdir[d].used)
+			return;
+		do
+			n = rnddir();
+		while (ddepth(n, -1) > 15);
+		tdir[d].used = 1;
+		tdir[d].up = n;
+		tdir[d].gen = gen++;
+		if (doit) {
+			dpath(d, a, sizeof(a));
+			must(mkdir(a, 0755), a);
+		}
+	} else if (op < 96) {		/* rmdir: must fail if it is in use */
+		d = rnddir();
+		if (d == 0)
+			return;
+		n = dempty(d);
+		if (doit) {
+			dpath(d, a, sizeof(a));
+			if (n)
+				must(rmdir(a), a);
+			else if (rmdir(a) == 0)
+				errx(1, "FAIL: rmdir of non-empty %s", a);
+			else if (errno != ENOTEMPTY)
+				err(1, "FAIL: rmdir %s", a);
+		}
+		if (n)
+			tdir[d].used = 0;
+	} else {			/* move a directory */
+		d = rnddir();
+		n = rnddir();
+		if (d == 0 || ddepth(n, d) == -1 || ddepth(n, -1) > 10)
+			return;
+		if (doit)
+			dpath(d, a, sizeof(a));
+		tdir[d].up = n;
+		tdir[d].gen = gen++;
+		if (doit) {
+			dpath(d, b, sizeof(b));
+			must(rename(a, b), a);
+		}
+	}
+}
+
+static int
+counttree(const char *path)
+{
+	char sub[PATH_MAX];
+	struct dirent *de;
+	struct stat st;
+	DIR *d;
+	int n = 0;
+
+	if ((d = opendir(path)) == NULL)
+		err(1, "FAIL: opendir %s", path);
+	errno = 0;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 ||
+		    strcmp(de->d_name, "..") == 0)
+			continue;
+		n++;
+		snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+		must(lstat(sub, &st), sub);
+		if (S_ISDIR(st.st_mode))
+			n += counttree(sub);
+		errno = 0;
+	}
+	if (errno != 0)
+		err(1, "FAIL: readdir %s", path);
+	closedir(d);
+	return n;
+}
+
+static void
+treeverify(int at)
+{
+	char a[PATH_MAX];
+	struct tino *ip;
+	struct stat st;
+	int i, n = 0, have, before = nfail;
+
+	for (i = 1; i < NDIR; i++) {
+		if (!tdir[i].used)
+			continue;
+		n++;
+		dpath(i, a, sizeof(a));
+		ok(stat(a, &st) == 0 && S_ISDIR(st.st_mode), "directory %s", a);
+	}
+	for (i = 0; i < NFIL; i++) {
+		if (!tfil[i].used)
+			continue;
+		n++;
+		ip = &tino[tfil[i].ino];
+		fpath(i, a, sizeof(a));
+		if (stat(a, &st) == -1) {
+			ok(0, "%s: %s", a, strerror(errno));
+			continue;
+		}
+		ok((int)st.st_nlink == ip->nlink, "%s: %d links, expected %d",
+		    a, (int)st.st_nlink, ip->nlink);
+		ok(isfile(a, ip->len, ip->seed), "%s: contents, size %lld, "
+		    "expected %d", a, (long long)st.st_size, ip->len);
+	}
+	have = counttree(".");
+	ok(have == n, "%d names, expected %d", have, n);
+	if (nfail != before)
+		errx(1, "FAIL: tree is wrong after %d operations, seed %u",
+		    at, seed);
+}
+
+static void
+dotree(int doit)
+{
+	int i, n = count > 0 ? count : 10000;
+
+	srnd(seed);
+	if ((tino = calloc(n + 1, sizeof(*tino))) == NULL)
+		err(1, "calloc");
+	tdir[0].used = 1;
+	for (i = 1; i <= n; i++) {
+		treeop(doit);
+		if (doit && i % 2500 == 0)
+			treeverify(i);
+	}
+	treeverify(n);
+	if (doit)
+		sync();
+}
+
+static void
+t_tree(void)
+{
+	dotree(1);
+}
+
+static void
+t_treecheck(void)
+{
+	dotree(0);
+}
+
+/* ---- several processes at once ---- */
+
+static void
+waitall(int n)
+{
+	int st;
+
+	while (n-- > 0) {
+		must(wait(&st), "wait");
+		if (WIFSIGNALED(st))
+			ok(0, "child killed by %s", strsignal(WTERMSIG(st)));
+		else
+			ok(st == 0, "child exits with 0");
+	}
+}
+
+static void
+t_parallel(void)
+{
+	char a[64], b[64];
+	int p, i, j, np = 6, n = count > 0 ? count : 400, bad = 0;
+
+	must(mkdir("shared", 0755), "mkdir");
+	for (p = 0; p < np; p++) {
+		switch (fork()) {
+		case -1:
+			err(1, "fork");
+		case 0:
+			for (i = 0; i < n; i++) {
+				snprintf(a, sizeof(a), "shared/new.%d.%d", p, i);
+				snprintf(b, sizeof(b), "shared/f.%d.%d", p, i);
+				mkfile(a, i * 37 % 40000, p * 1000 + i);
+				must(rename(a, b), a);
+				if (i % 3 == 0)
+					must(unlink(b), b);
+				else if (!isfile(b, i * 37 % 40000,
+				    p * 1000 + i))
+					errx(1, "FAIL: %s contents", b);
+				/* all processes fight over one name */
+				mkfile(a, 10, p);
+				must(rename(a, "shared/one"), a);
+				if (exists(a))
+					errx(1, "FAIL: %s not renamed", a);
+			}
+			_exit(0);
+		}
+	}
+	waitall(np);
+	for (p = j = 0; p < np; p++)
+		for (i = 0; i < n; i++) {
+			snprintf(b, sizeof(b), "shared/f.%d.%d", p, i);
+			if (i % 3 == 0)
+				bad += exists(b);
+			else {
+				j++;
+				bad += !isfile(b, i * 37 % 40000, p * 1000 + i);
+			}
+		}
+	ok(bad == 0, "%d files wrong", bad);
+	i = countdir("shared");
+	ok(i == j + 1, "%d names, expected %d", i, j + 1);
+}
+
+/* fsync from several processes: all of them have to come back */
+static void
+t_fsync(void)
+{
+	char a[64], buf[3000];
+	int fd, p, i, np = 4, n = count > 0 ? count : 200;
+
+	for (p = 0; p < np; p++) {
+		switch (fork()) {
+		case -1:
+			err(1, "fork");
+		case 0:
+			snprintf(a, sizeof(a), "f%d", p);
+			fd = must(open(a, O_RDWR | O_CREAT, 0644), a);
+			for (i = 0; i < n; i++) {
+				pattern(buf, sizeof(buf), 0, i);
+				xwrite(fd, buf, sizeof(buf), i * sizeof(buf));
+				must(fsync(fd), "fsync");
+			}
+			_exit(0);
+		}
+	}
+	waitall(np);
+}
+
+/* fill the file system; run this on a small one */
+static void
+t_enospc(void)
+{
+	char a[64], *buf;
+	size_t len = 64 * BLK;
+	int fd, i, j, n, round, e = 0;
+	ssize_t r;
+
+	if ((buf = malloc(len)) == NULL)
+		err(1, "malloc");
+	mkfile("keep", 3 * BLK, 42);
+	for (round = 0; round < 3; round++) {
+		for (n = 0; ; n++) {
+			snprintf(a, sizeof(a), "fill.%d", n);
+			if ((fd = open(a, O_WRONLY | O_CREAT, 0644)) == -1) {
+				e = errno;
+				break;
+			}
+			pattern(buf, len, 0, n);
+			for (j = 0; j < 16; j++)
+				if ((r = write(fd, buf, len)) != (ssize_t)len)
+					break;
+			e = r == -1 ? errno : 0;
+			close(fd);
+			if (j != 16)
+				break;
+			if (n > 100000)
+				errx(1, "file system does not fill up");
+		}
+		ok(e == ENOSPC || e == 0, "round %d: full after %d MB: %s",
+		    round, n * 16, strerror(e));
+		ok(isfile("keep", 3 * BLK, 42), "old file is unharmed");
+		for (i = 0; i <= n; i++) {
+			snprintf(a, sizeof(a), "fill.%d", i);
+			if (exists(a))
+				must(unlink(a), "unlink on a full file system");
+		}
+		/* blocks are freed in the background */
+		for (i = 0; i < 30; i++) {
+			sync();
+			fd = must(open("probe", O_WRONLY | O_CREAT, 0644),
+			    "create after making room");
+			for (j = 0; j < 32; j++)
+				if (write(fd, buf, len) != (ssize_t)len)
+					break;
+			close(fd);
+			must(unlink("probe"), "unlink");
+			if (j == 32)
+				break;
+			sleep(1);
+		}
+		ok(i < 30, "round %d: room is back after deleting", round);
+		if (i == 30)
+			break;
+	}
+}
+
+/* ---- main ---- */
+
+static const struct test {
+	const char	*name;
+	void		(*fn)(void);
+} tests[] = {
+	{ "rmdir", t_rmdir },		{ "rename", t_rename },
+	{ "renameloop", t_renameloop },
+	{ "looprace", t_looprace },	{ "link", t_link },
+	{ "namecache", t_namecache },
+	{ "names", t_names },		{ "readdir", t_readdir },
+	{ "readdir2", t_readdir2 },	{ "truncate", t_truncate },
+	{ "staletail", t_staletail },	{ "sparse", t_sparse },
+	{ "unlinked", t_unlinked },	{ "openrace", t_openrace },
+	{ "append", t_append },
+	{ "mmap", t_mmap },		{ "exec", t_exec },
+	{ "attr", t_attr },		{ "fsx", t_fsx },
+	{ "chflags", t_chflags },
+	{ "fsxtail", t_fsxtail },	{ "tree", t_tree },
+	{ "treecheck", t_treecheck },	{ "parallel", t_parallel },
+	{ "fsync", t_fsync },		{ "enospc", t_enospc },
+	{ NULL, NULL }
+};
+
+static void
+usage(void)
+{
+	const struct test *t;
+
+	fprintf(stderr, "usage: gefstest [-v] [-n count] [-s seed] "
+	    "[-t timeout] test directory\ntests:");
+	for (t = tests; t->name != NULL; t++)
+		fprintf(stderr, " %s", t->name);
+	fprintf(stderr, "\n");
+	exit(2);
+}
+
+int
+main(int argc, char *argv[])
+{
+	const struct test *t;
+	const char *e;
+	char dir[PATH_MAX];
+	int ch, i, st, timeout = 300;
+	pid_t pid;
+
+	while ((ch = getopt(argc, argv, "n:s:t:v")) != -1) {
+		e = NULL;
+		switch (ch) {
+		case 'n':
+			count = strtonum(optarg, 1, INT_MAX, &e);
+			break;
+		case 's':
+			seed = strtonum(optarg, 0, UINT_MAX, &e);
+			break;
+		case 't':
+			timeout = strtonum(optarg, 1, 1000000, &e);
+			break;
+		case 'v':
+			verbose = 1;
+			break;
+		default:
+			usage();
+		}
+		if (e != NULL)
+			errx(2, "%s: %s", optarg, e);
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc != 2)
+		usage();
+	for (t = tests; t->name != NULL; t++)
+		if (strcmp(t->name, argv[0]) == 0)
+			break;
+	if (t->name == NULL)
+		usage();
+
+	snprintf(dir, sizeof(dir), "%s/t_%s", argv[1],
+	    t->fn == t_treecheck ? "tree" : t->name);
+	if (t->fn != t_treecheck && mkdir(dir, 0755) == -1)
+		err(1, "FAIL: mkdir %s", dir);
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	if ((pid = fork()) == -1)
+		err(1, "fork");
+	if (pid == 0) {
+		setpgid(0, 0);
+		if (chdir(dir) == -1)
+			err(1, "FAIL: chdir %s", dir);
+		umask(022);
+		t->fn();
+		exit(nfail != 0);
+	}
+	for (i = 0; i < timeout * 10; i++) {
+		switch (waitpid(pid, &st, WNOHANG)) {
+		case -1:
+			err(1, "waitpid");
+		case 0:
+			usleep(100000);
+			continue;
+		}
+		if (WIFSIGNALED(st))
+			errx(1, "FAIL: %s: %s", t->name,
+			    strsignal(WTERMSIG(st)));
+		return WEXITSTATUS(st);
+	}
+	killpg(pid, SIGKILL);
+	errx(1, "FAIL: %s: still running after %d seconds", t->name, timeout);
+}

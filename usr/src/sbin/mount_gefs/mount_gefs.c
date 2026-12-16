@@ -34,13 +34,14 @@ void	gefs_usage(void);
 static const struct mntopt mopts[] = {
 	MOPT_STDOPTS,
 	MOPT_UPDATE,
+	MOPT_WXALLOWED,
 	{ NULL }
 };
 
 int
 main(int argc, char *argv[])
 {
-	struct gefs_args args;		/* XXX ffs_args */
+	struct gefs_args args;
 	int ch, mntflags;
 	char fs_name[PATH_MAX], *errcause;
 
@@ -57,12 +58,17 @@ main(int argc, char *argv[])
 	argc -= optind;
 	argv += optind;
 
-	if (argc != 2)
+	if (argc < 2 || argc > 3)
 		gefs_usage();
 
 	args.fspec = argv[0];		/* The name of the device file. */
 	if (realpath(argv[1], fs_name) == NULL)	/* The mount point. */
 		err(1, "realpath %s", argv[1]);
+	if(argc < 3)
+		args.aname = "main";
+	else
+		args.aname = argv[2];
+		
 
 #define DEFAULT_ROOTUID	-2
 	args.export_info.ex_root = DEFAULT_ROOTUID;
@@ -96,6 +102,6 @@ void
 gefs_usage(void)
 {
 	(void)fprintf(stderr,
-		"usage: mount_gefs [-o options] special node\n");
+		"usage: mount_gefs [-o options] special node [mntname]\n");
 	exit(1);
 }

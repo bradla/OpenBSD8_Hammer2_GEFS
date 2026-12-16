@@ -268,23 +268,60 @@ int
 gefs_ioctl(void *p)
 {
 	struct vop_ioctl_args *ap = p;
+	struct vnode *vp = ap->a_vp;
 	struct gefs_snap *gs;
 	struct gefs_retain *gr;
-	int v, err, res;
+	int v, err;
+	Mount *mnt;
+	Gefs *fs;
 
-	res = -1;
+	switch(ap->a_command){
+	case GEFS_SNAP:
+	case GEFS_FORK:
+	case GEFS_DEL:
+	case GEFS_RETAIN:
+	case GEFS_BALLAST:
+	case GEFS_DEBUG:
+#ifdef GEFSPERF
+	case GEFS_PERFGET:
+	case GEFS_PERFCLR:
+#endif
+		break;
+	default:
+		/*
+		 * Not ours: isatty() and friends send TIOCGETA etc. to
+		 * every file; ENOTTY is the answer they expect.
+		 */
+		return ENOTTY;
+	}
+	/* snapshot and tuning commands change the whole file system */
+	if((err = suser(curproc)) != 0)
+		return err;
+#ifdef GEFSPERF
+	if(ap->a_command == GEFS_PERFGET){
+		gefs_perfget(ap->a_data);
+		return 0;
+	}
+	if(ap->a_command == GEFS_PERFCLR){
+		gefs_perfclr();
+		return 0;
+	}
+#endif
+
+	mnt = vp->v_mount->mnt_data;
+	fs = mnt->fs;
+	err = 0;
 	rw_enter(&fs->mutlk, RW_WRITE);
 	switch(ap->a_command){
-	default:
-		return EINVAL;
 	case GEFS_SNAP:
 	case GEFS_FORK:
 	case GEFS_DEL:
 		gs = ap->a_data;
-		if(memchr(gs->gs_old, 0, sizeof(gs->gs_old)) == NULL)
-		    return EINVAL;
-		if(memchr(gs->gs_new, 0, sizeof(gs->gs_new)) == NULL)
-		    return EINVAL;
+		if(memchr(gs->gs_old, 0, sizeof(gs->gs_old)) == NULL ||
+		    memchr(gs->gs_new, 0, sizeof(gs->gs_new)) == NULL){
+			err = EINVAL;
+			break;
+		}
 		switch(ap->a_command){
 		case GEFS_SNAP:
 			err = gefs_takesnap(fs, gs->gs_old, gs->gs_new, 0);
@@ -296,30 +333,32 @@ gefs_ioctl(void *p)
 			err = gefs_clrsnap(fs, gs->gs_old);
 			break;
 		}
-		if(err != 0)
-			return err;
-		rwsleep(&fs->ioctlrz, &fs->mutlk, IPL_NONE, "cmdwait", 0);
+		if(err == 0)
+			rwsleep(&fs->ioctlrz, &fs->mutlk, IPL_NONE, "cmdwait", 0);
 		break;
 	case GEFS_RETAIN:
 		gr = ap->a_data;
-		if(memchr(gr->gr_snap, 0, sizeof(gr->gr_snap)) == NULL)
-			return EINVAL;
-		if(memchr(gr->gr_sched, 0, sizeof(gr->gr_sched)) == NULL)
-			return EINVAL;
-		if ((err = gefs_setretain(fs, gr->gr_snap, gr->gr_sched)) != 0)
-			return err;
-		rwsleep(&fs->ioctlrz, &fs->mutlk, IPL_NONE, "cmdwait", 0);
+		if(memchr(gr->gr_snap, 0, sizeof(gr->gr_snap)) == NULL ||
+		    memchr(gr->gr_sched, 0, sizeof(gr->gr_sched)) == NULL){
+			err = EINVAL;
+			break;
+		}
+		if((err = gefs_setretain(fs, gr->gr_snap, gr->gr_sched)) == 0)
+			rwsleep(&fs->ioctlrz, &fs->mutlk, IPL_NONE, "cmdwait", 0);
 		break;
 	case GEFS_BALLAST:
 		v = *(int*)ap->a_data;
-		if(v & ~1)
-			return EINVAL;
+		if(v & ~1){
+			err = EINVAL;
+			break;
+		}
 		fs->usereserve = v;
 		break;
 	case GEFS_DEBUG:
 		fs->debug =  *(int*)ap->a_data;
 		break;
 	}
+	/* every path leaves through here: never return holding mutlk */
 	rw_exit(&fs->mutlk);
-	return 0;
+	return err;
 }

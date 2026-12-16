@@ -516,9 +516,9 @@ vn_ioctl(struct file *fp, u_long com, caddr_t data, struct proc *p)
 	struct vattr vattr;
 	int error = ENOTTY;
 
-	com, vp->v_type, VREG, VDIR);
 	KERNEL_LOCK();
 	switch (vp->v_type) {
+
 	case VREG:
 	case VDIR:
 		if (com == FIONREAD) {
@@ -526,12 +526,12 @@ vn_ioctl(struct file *fp, u_long com, caddr_t data, struct proc *p)
 			if (error)
 				break;
 			*(int *)data = vattr.va_size - foffset(fp);
-			break;
-		} else if (com == FIOASYNC) {			/* XXX */
+
+		} else if (com == FIOASYNC)			/* XXX */
 			error = 0;				/* XXX */
-			break;
-		}
-		/* wet floor */
+		if (error != ENOTTY)	/* port: unhandled ioctl falls through */
+			break;		/* to the VFIFO/VCHR path */
+		/* FALLTHROUGH */
 	case VFIFO:
 	case VCHR:
 	case VBLK:

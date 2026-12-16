@@ -1,7 +1,3 @@
-./usr/libdata/perl5/pod/perl5385delta.pod
-./usr/libdata/perl5/pod/perl5403delta.pod
-./usr/libdata/perl5/pod/perl5421delta.pod
-./usr/libdata/perl5/pod/perl5422delta.pod
 ./usr/share/doc/mg/tutorial
 ./usr/share/info/amdref.info
 ./usr/share/info/cvs.info
@@ -270,9 +266,11 @@
 ./usr/share/man/man1/perl5401delta.1
 ./usr/share/man/man1/perl5402delta.1
 ./usr/share/man/man1/perl5403delta.1
+./usr/share/man/man1/perl5404delta.1
 ./usr/share/man/man1/perl5420delta.1
 ./usr/share/man/man1/perl5421delta.1
 ./usr/share/man/man1/perl5422delta.1
+./usr/share/man/man1/perl5423delta.1
 ./usr/share/man/man1/perl561delta.1
 ./usr/share/man/man1/perl56delta.1
 ./usr/share/man/man1/perl581delta.1
@@ -1799,21 +1797,6 @@
 ./usr/share/man/man4/lmn.4
 ./usr/share/man/man4/lmtemp.4
 ./usr/share/man/man4/lo.4
-./usr/share/man/man4/loongson/apm.4
-./usr/share/man/man4/loongson/autoconf.4
-./usr/share/man/man4/loongson/bonito.4
-./usr/share/man/man4/loongson/gdiumiic.4
-./usr/share/man/man4/loongson/glxclk.4
-./usr/share/man/man4/loongson/glxpcib.4
-./usr/share/man/man4/loongson/htb.4
-./usr/share/man/man4/loongson/intro.4
-./usr/share/man/man4/loongson/leioc.4
-./usr/share/man/man4/loongson/mem.4
-./usr/share/man/man4/loongson/sisfb.4
-./usr/share/man/man4/loongson/smfb.4
-./usr/share/man/man4/loongson/stsec.4
-./usr/share/man/man4/loongson/voyager.4
-./usr/share/man/man4/loongson/ykbec.4
 ./usr/share/man/man4/lpt.4
 ./usr/share/man/man4/luna88k/autoconf.4
 ./usr/share/man/man4/luna88k/cbus.4
@@ -1911,6 +1894,7 @@
 ./usr/share/man/man4/mvsw.4
 ./usr/share/man/man4/mvtemp.4
 ./usr/share/man/man4/mvuart.4
+./usr/share/man/man4/mwx.4
 ./usr/share/man/man4/myx.4
 ./usr/share/man/man4/ne.4
 ./usr/share/man/man4/neo.4
@@ -2045,6 +2029,7 @@
 ./usr/share/man/man4/qlw.4
 ./usr/share/man/man4/qsphy.4
 ./usr/share/man/man4/qwx.4
+./usr/share/man/man4/qwz.4
 ./usr/share/man/man4/radio.4
 ./usr/share/man/man4/ral.4
 ./usr/share/man/man4/random.4
@@ -2056,6 +2041,8 @@
 ./usr/share/man/man4/rge.4
 ./usr/share/man/man4/rgephy.4
 ./usr/share/man/man4/ricohrtc.4
+./usr/share/man/man4/riscv64/aplic.4
+./usr/share/man/man4/riscv64/imsic.4
 ./usr/share/man/man4/riscv64/intro.4
 ./usr/share/man/man4/riscv64/mpfclock.4
 ./usr/share/man/man4/riscv64/mpfgpio.4
@@ -2090,6 +2077,7 @@
 ./usr/share/man/man4/rkiic.4
 ./usr/share/man/man4/rkiis.4
 ./usr/share/man/man4/rkiovd.4
+./usr/share/man/man4/rkotp.4
 ./usr/share/man/man4/rkpcie.4
 ./usr/share/man/man4/rkpciephy.4
 ./usr/share/man/man4/rkpinctrl.4
@@ -2111,7 +2099,8 @@
 ./usr/share/man/man4/rtwn.4
 ./usr/share/man/man4/rum.4
 ./usr/share/man/man4/run.4
-./usr/share/man/man4/safte.4
+./usr/share/man/man4/sambat.4
+./usr/share/man/man4/samsabi.4
 ./usr/share/man/man4/sbus.4
 ./usr/share/man/man4/schsio.4
 ./usr/share/man/man4/scmi.4
@@ -2306,6 +2295,7 @@
 ./usr/share/man/man4/umsm.4
 ./usr/share/man/man4/umstc.4
 ./usr/share/man/man4/umt.4
+./usr/share/man/man4/uncm.4
 ./usr/share/man/man4/unix.4
 ./usr/share/man/man4/uoaklux.4
 ./usr/share/man/man4/uoakrh.4
@@ -2653,6 +2643,7 @@
 ./usr/share/man/man8/ftpd.8
 ./usr/share/man/man8/fw_update.8
 ./usr/share/man/man8/genassym.sh.8
+./usr/share/man/man8/gefs.8
 ./usr/share/man/man8/getty.8
 ./usr/share/man/man8/group.8
 ./usr/share/man/man8/groupadd.8
@@ -2716,7 +2707,6 @@
 ./usr/share/man/man8/login_skey.8
 ./usr/share/man/man8/login_token.8
 ./usr/share/man/man8/login_yubikey.8
-./usr/share/man/man8/loongson/MAKEDEV.8
 ./usr/share/man/man8/lpc.8
 ./usr/share/man/man8/lpd.8
 ./usr/share/man/man8/luna88k/MAKEDEV.8
@@ -2750,6 +2740,7 @@
 ./usr/share/man/man8/mount_cd9660.8
 ./usr/share/man/man8/mount_ext2fs.8
 ./usr/share/man/man8/mount_ffs.8
+./usr/share/man/man8/mount_gefs.8
 ./usr/share/man/man8/mount_hammer2.8
 ./usr/share/man/man8/mount_msdos.8
 ./usr/share/man/man8/mount_nfs.8
@@ -2769,6 +2760,7 @@
 ./usr/share/man/man8/newaliases.8
 ./usr/share/man/man8/newfs.8
 ./usr/share/man/man8/newfs_ext2fs.8
+./usr/share/man/man8/newfs_gefs.8
 ./usr/share/man/man8/newfs_hammer2.8
 ./usr/share/man/man8/newfs_msdos.8
 ./usr/share/man/man8/newsyslog.8
@@ -2851,6 +2843,8 @@
 ./usr/share/man/man8/rpc.statd.8
 ./usr/share/man/man8/rpcinfo.8
 ./usr/share/man/man8/rpki-client.8
+./usr/share/man/man8/rtrctl.8
+./usr/share/man/man8/rtrd.8
 ./usr/share/man/man8/sa.8
 ./usr/share/man/man8/sasyncd.8
 ./usr/share/man/man8/savecore.8

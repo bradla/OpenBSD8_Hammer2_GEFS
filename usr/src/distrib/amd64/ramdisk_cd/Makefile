@@ -1,7 +1,7 @@
 #	$OpenBSD: Makefile,v 1.40 2025/12/15 16:02:47 deraadt Exp $
 
 FS=		miniroot${OSrev}.img
-FSSIZE=		13312
+FSSIZE=		14336
 EFICDBOOT=	eficdboot
 EFICDBOOTSIZE=	350K
 CDROM=		cd${OSrev}.iso
@@ -66,7 +66,7 @@ ${CDROM}: bsd.rd ${EFICDBOOT}
 
 # Self-contained install CD: the bootonly cd-dir plus the release sets, so the
 # installer's "Location of sets? cd0" path serves them locally and no network
-# (or HTTP mirror) is needed -- which is what a HAMMER2 root install requires,
+# (or HTTP mirror) is needed which is what a HAMMER2 root install requires,
 # since the sets must be the ones built from this tree, not a public mirror.
 # Sets are taken from SETSDIR (defaults to RELEASEDIR); any that are missing
 # are skipped with a warning rather than failing the build.  bsd.rd is taken

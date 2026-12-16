@@ -21,4 +21,22 @@ struct gefs_retain {
 #define GEFS_BALLAST	_IOW('G', 5, int)	/* 0 or 1 for enabling ballast */
 #define GEFS_DEBUG	_IOW('G', 6, int)	/* debug level */
 
+/*
+ * Where the time goes: kernels with "option GEFSPERF" only, others say
+ * ENOTTY. The times are of calls that returned, and include what is below.
+ */
+#define GEFSPERF_MAX	24
+struct gefs_perf {
+	uint64_t	gp_hz;			/* ticks in a second */
+	uint32_t	gp_n;			/* valid entries */
+	uint32_t	gp_pad;
+	struct {
+		char		name[16];
+		uint64_t	count;
+		uint64_t	ticks;
+	} gp_ent[GEFSPERF_MAX];
+};
+#define GEFS_PERFGET	_IOR('G', 120, struct gefs_perf)
+#define GEFS_PERFCLR	_IO('G', 121)
+
 #endif

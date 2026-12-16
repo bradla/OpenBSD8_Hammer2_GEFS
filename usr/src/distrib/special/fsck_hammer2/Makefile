@@ -1,6 +1,6 @@
 #	Crunch-only build of fsck_hammer2(8) for the install ramdisk.
 #
-#	Exists for the same reason as distrib/special/hammer2 -- read the long
+#	Exists for the same reason as distrib/special/hammer2 read the long
 #	comment there.  Short version: fsck_hammer2 compiles ondisk.c, subs.c,
 #	xxhash.c and icrc32.c, exactly as newfs_hammer2 and hammer2 do, and the
 #	compiler's per-translation-unit __retguard_NNN cookie names are not
@@ -24,7 +24,7 @@ SRCS=	fsck_hammer2.c test.c ondisk.c subs.c xxhash.c icrc32.c
 CFLAGS+=	-I${.CURDIR}/../../../sys
 CFLAGS+=	-I${.CURDIR}/../../../sbin/hammer2
 
-# the whole point of this directory -- see above
+# the whole point of this directory see above
 CFLAGS+=	-fno-ret-protector
 
 DPADD+=		${LIBCRYPTO}

@@ -1,4 +1,4 @@
-/*	$OpenBSD: i386_installboot.c,v 1.52 2026/11/10 06:28:27 miod Exp $	*/
+/*	$OpenBSD: i386_installboot.c,v 1.51 2025/09/17 16:12:10 deraadt Exp $	*/
 /*	$NetBSD: installboot.c,v 1.5 1995/11/17 23:23:50 gwr Exp $ */
 
 /*
@@ -76,20 +76,22 @@ char	*blkstore;
 size_t	blksize;
 
 struct sym_data pbr_symbols[] = {
-	{"fs_bsize_p",	2},
-	{"fs_bsize_s",	2},
-	{"fsbtodb",	1},
-	{"p_offset",	4},
-	{"inodeblk",	4},
-	{"inodedbl",	4},
-	{"nblocks",	2},
-	{"blkincr",	1},
+	{"_fs_bsize_p",	2},
+	{"_fs_bsize_s",	2},
+	{"_fsbtodb",	1},
+	{"_p_offset",	4},
+	{"_inodeblk",	4},
+	{"_inodedbl",	4},
+	{"_nblocks",	2},
+	{"_blkincr",	1},
 	{NULL}
 };
 
 static void	devread(int, void *, daddr_t, size_t, char *);
 static u_int	findopenbsd(int, struct disklabel *);
 static int	getbootparams(char *, int, struct disklabel *);
+static int	isgefs(const char *);
+static void	gefs_installboot(int, char *, struct disklabel *);
 static char	*loadproto(char *, long *);
 static int	gpt_chk_mbr(struct dos_partition *, u_int64_t);
 static int	sbchk(struct fs *, daddr_t);
@@ -171,6 +173,12 @@ md_installboot(int devfd, char *dev)
 	part = findgptefisys(devfd, &dl, &gpart, &gp);
 	if (part != -1) {
 		write_filesystem(&dl, (char)part, gpart, &gp);
+		return;
+	}
+
+	/* gefs root: stage2 goes into the gefs boot area, not a file. */
+	if (isgefs(root)) {
+		gefs_installboot(devfd, dev, &dl);
 		return;
 	}
 
@@ -891,8 +899,8 @@ getbootparams(char *boot, int devfd, struct disklabel *dl)
 	 * Now set the values that will need to go into biosboot
 	 * (the partition boot record, a.k.a. the PBR).
 	 */
-	sym_set_value(pbr_symbols, "fs_bsize_p", (fs->fs_bsize / 16));
-	sym_set_value(pbr_symbols, "fs_bsize_s", (fs->fs_bsize /
+	sym_set_value(pbr_symbols, "_fs_bsize_p", (fs->fs_bsize / 16));
+	sym_set_value(pbr_symbols, "_fs_bsize_s", (fs->fs_bsize /
 	    dl->d_secsize));
 
 	/*
@@ -904,16 +912,16 @@ getbootparams(char *boot, int devfd, struct disklabel *dl)
 	 *
 	 * N.B.: ASSUMES fs_fsize is a power of 2 of d_secsize.
 	 */
-	sym_set_value(pbr_symbols, "fsbtodb",
+	sym_set_value(pbr_symbols, "_fsbtodb",
 	    ffs(fs->fs_fsize / dl->d_secsize) - 1);
 
-	sym_set_value(pbr_symbols, "p_offset", pp->p_offset);
-	sym_set_value(pbr_symbols, "inodeblk",
+	sym_set_value(pbr_symbols, "_p_offset", pp->p_offset);
+	sym_set_value(pbr_symbols, "_inodeblk",
 	    ino_to_fsba(fs, fsb.st_ino));
-	sym_set_value(pbr_symbols, "inodedbl",
+	sym_set_value(pbr_symbols, "_inodedbl",
 	    ((((char *)ap) - buf) + INODEOFF));
-	sym_set_value(pbr_symbols, "nblocks", ndb);
-	sym_set_value(pbr_symbols, "blkincr", incr);
+	sym_set_value(pbr_symbols, "_nblocks", ndb);
+	sym_set_value(pbr_symbols, "_blkincr", incr);
 
 	if (verbose) {
 		fprintf(stderr, "%s is %d blocks x %d bytes\n",
@@ -932,6 +940,183 @@ getbootparams(char *boot, int devfd, struct disklabel *dl)
 	free (buf);
 
 	return 0;
+}
+
+/*
+ * gefs root.  biosboot can only follow an FFS inode's block list, so the
+ * stage2 boot program is not loaded from a file: it is written to the boot
+ * area that newfs_gefs(8) leaves unused between the superblock and the
+ * first arena, together with two blocks that stand in for the inode's
+ * direct block list and its first indirect block.  biosboot itself needs
+ * no change.  In 16 KB gefs blocks from the start of the partition:
+ *
+ *	0	never written by gefs (PBR and disklabel may live here)
+ *	1	superblock
+ *	2	direct block list: blocks 4..15, then the indirect block (3)
+ *	3	indirect block list: blocks 16...
+ *	4...	stage2, up to the first arena
+ *
+ * The arena addresses come from the superblock, so a file system made by
+ * a newfs_gefs without the boot area is refused, never overwritten.
+ */
+#define GEFS_BLKSZ	16384
+#define GEFS_VERSION	"gefs9.00"
+#define GEFS_SB_BLKSZ	8	/* superblock offsets, see sys/gefs/pack.c */
+#define GEFS_SB_NARENA	16
+#define GEFS_SB_ARENAS	104	/* narena x (addr[8] hash[8]) */
+#define GEFS_LISTBLK	2
+#define GEFS_INDBLK	3
+#define GEFS_BOOTBLK	4
+#define PBR_NDADDR	12	/* direct blocks biosboot reads first */
+
+static u_int64_t
+gefs_get64(const u_char *p)
+{
+	u_int64_t v = 0;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		v = v << 8 | p[i];
+	return v;
+}
+
+static u_int32_t
+gefs_get32(const u_char *p)
+{
+	return (u_int32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+}
+
+static int
+isgefs(const char *path)
+{
+	struct statfs	sf;
+
+	if (statfs(path, &sf) == -1)
+		err(1, "statfs: %s", path);
+	return strncmp(sf.f_fstypename, MOUNT_GEFS, MFSNAMELEN) == 0;
+}
+
+static void
+gefs_installboot(int devfd, char *dev, struct disklabel *dl)
+{
+	struct stat	 rsb, dsb, bsb;
+	struct partition *pp;
+	u_char		*sb, *area;
+	u_int32_t	*list;
+	u_int64_t	 poff, addr, first;
+	off_t		 areaoff;
+	size_t		 size, areasz;
+	dev_t		 bdev;
+	int		 fd, i, narena, nblk, maxblk, secsz, mib[3];
+
+	secsz = dl->d_secsize;
+	if (secsz <= 0 || GEFS_BLKSZ % secsz != 0)
+		errx(1, "%s: sector size %d not supported", dev, secsz);
+
+	/* The gefs partition holding root; st_dev as checked for ffs. */
+	if (stat(root, &rsb) == -1)
+		err(1, "stat: %s", root);
+	if (fstat(devfd, &dsb) == -1)
+		err(1, "fstat: %s", dev);
+	mib[0] = CTL_MACHDEP;
+	mib[1] = CPU_CHR2BLK;
+	mib[2] = dsb.st_rdev;
+	size = sizeof(bdev);
+	if (sysctl(mib, 3, &bdev, &size, NULL, 0) == -1)
+		err(1, "sysctl chr2blk");
+	if (rsb.st_dev / MAXPARTITIONS != bdev / MAXPARTITIONS)
+		errx(1, "%s: gefs root %s is not on this disk", dev, root);
+	pp = &dl->d_partitions[DISKPART(rsb.st_dev)];
+	if (pp->p_fstype != FS_GEFS)
+		errx(1, "%s: partition %c is not GEFS", dev,
+		    'a' + DISKPART(rsb.st_dev));
+	poff = DL_GETPOFFSET(pp);
+	if (poff > UINT32_MAX)
+		errx(1, "%s: partition %c starts beyond sector %u",
+		    dev, 'a' + DISKPART(rsb.st_dev), UINT32_MAX);
+
+	/* The superblock gives the boot area's end: the first arena. */
+	if ((sb = malloc(GEFS_BLKSZ)) == NULL)
+		err(1, NULL);
+	if (pread(devfd, sb, GEFS_BLKSZ, (off_t)poff * secsz + GEFS_BLKSZ) !=
+	    GEFS_BLKSZ)
+		err(1, "%s: read gefs superblock", dev);
+	if (memcmp(sb, GEFS_VERSION, 8) != 0)
+		errx(1, "%s: no %s superblock in block 1", dev, GEFS_VERSION);
+	if (gefs_get32(sb + GEFS_SB_BLKSZ) != GEFS_BLKSZ)
+		errx(1, "%s: gefs block size %u not supported", dev,
+		    gefs_get32(sb + GEFS_SB_BLKSZ));
+	narena = gefs_get32(sb + GEFS_SB_NARENA);
+	if (narena < 1 || narena > 255)
+		errx(1, "%s: bad gefs arena count %d", dev, narena);
+	first = UINT64_MAX;
+	for (i = 0; i < narena; i++) {
+		addr = gefs_get64(sb + GEFS_SB_ARENAS + 16 * i);
+		if (addr % GEFS_BLKSZ != 0 || addr < 2 * GEFS_BLKSZ)
+			errx(1, "%s: bad gefs arena address 0x%llx", dev,
+			    (unsigned long long)addr);
+		if (addr < first)
+			first = addr;
+	}
+	free(sb);
+	maxblk = first / GEFS_BLKSZ - GEFS_BOOTBLK;
+	if (maxblk > PBR_NDADDR + GEFS_BLKSZ / 4)
+		maxblk = PBR_NDADDR + GEFS_BLKSZ / 4;
+
+	/* Read stage2. */
+	if ((fd = open(stage2, O_RDONLY)) == -1)
+		err(1, "open: %s", stage2);
+	if (fstat(fd, &bsb) == -1)
+		err(1, "fstat: %s", stage2);
+	if (bsb.st_size <= 0)
+		errx(1, "%s: empty", stage2);
+	nblk = howmany(bsb.st_size, GEFS_BLKSZ);
+	if (maxblk <= 0)
+		errx(1, "%s: gefs file system has no boot area; "
+		    "make it again with this newfs_gefs", dev);
+	if (nblk > maxblk)
+		errx(1, "%s: %s needs %d blocks, the gefs boot area has %d",
+		    dev, stage2, nblk, maxblk);
+
+	areasz = (size_t)(GEFS_BOOTBLK - GEFS_LISTBLK + nblk) * GEFS_BLKSZ;
+	if ((area = calloc(1, areasz)) == NULL)
+		err(1, NULL);
+	if (read(fd, area + (GEFS_BOOTBLK - GEFS_LISTBLK) * GEFS_BLKSZ,
+	    bsb.st_size) != bsb.st_size)
+		err(1, "read: %s", stage2);
+	close(fd);
+
+	/* Block lists, in 32-bit entries as in an FFS1 inode. */
+	list = (u_int32_t *)area;
+	for (i = 0; i < nblk && i < PBR_NDADDR; i++)
+		list[i] = htole32(GEFS_BOOTBLK + i);
+	list[PBR_NDADDR] = htole32(GEFS_INDBLK);
+	list = (u_int32_t *)(area + GEFS_BLKSZ);
+	for (i = PBR_NDADDR; i < nblk; i++)
+		list[i - PBR_NDADDR] = htole32(GEFS_BOOTBLK + i);
+
+	areaoff = (off_t)poff * secsz + GEFS_LISTBLK * GEFS_BLKSZ;
+	if (verbose)
+		fprintf(stderr, "%s %s (%d blocks x %d bytes) to the gefs "
+		    "boot area of partition %c at sector %llu\n",
+		    (nowrite ? "would write" : "writing"), stage2, nblk,
+		    GEFS_BLKSZ, 'a' + DISKPART(rsb.st_dev),
+		    (unsigned long long)(areaoff / secsz));
+	if (!nowrite && pwrite(devfd, area, areasz, areaoff) !=
+	    (ssize_t)areasz)
+		err(1, "%s: write gefs boot area", dev);
+	free(area);
+
+	sym_set_value(pbr_symbols, "_fs_bsize_p", GEFS_BLKSZ / 16);
+	sym_set_value(pbr_symbols, "_fs_bsize_s", GEFS_BLKSZ / secsz);
+	sym_set_value(pbr_symbols, "_fsbtodb", ffs(GEFS_BLKSZ / secsz) - 1);
+	sym_set_value(pbr_symbols, "_p_offset", (u_int32_t)poff);
+	sym_set_value(pbr_symbols, "_inodeblk", GEFS_LISTBLK);
+	sym_set_value(pbr_symbols, "_inodedbl", INODEOFF);
+	sym_set_value(pbr_symbols, "_nblocks", nblk);
+	sym_set_value(pbr_symbols, "_blkincr", 0);
+
+	write_bootblocks(devfd, dev, dl);
 }
 
 void

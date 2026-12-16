@@ -76,6 +76,14 @@ enum {
 	Lgblk	= 14,
 	Blksz	= (1ULL<<Lgblk),
 
+	/*
+	 * Left unused between the superblock (block 1) and the first
+	 * arena, from byte 2*Blksz on: installboot(8) puts the BIOS
+	 * second stage /boot there.  Nothing in gefs reads or writes it;
+	 * the arena addresses are in the superblock.
+	 */
+	Bootrsv	= 1*MiB,
+
 	Nrefbuf	= 1024,			/* number of ref incs before syncing */
 	Nfidtab	= 1024,			/* number of fit hash entries */
 	Nflushtab = 1024,		/* flush table size */
@@ -206,8 +214,8 @@ struct Msg {
 
 enum {
 	/*
-	 * dent: pqid[8] qid[8] -- a directory entry key.
-	 * ptr:  off[8] hash[8] gen[8] -- a key for an Dir block.
+	 * dent: pqid[8] qid[8] a directory entry key.
+	 * ptr:  off[8] hash[8] gen[8] a key for an Dir block.
 	 * dir:  serialized Xdir
 	 */
 
@@ -225,6 +233,7 @@ enum {
 	Kconf,	/* name[] => value[] */
 
 	Khref,	/* qid[8] => refs[8] 			hardlink refs */
+	Kino,
 };
 
 struct Blk {

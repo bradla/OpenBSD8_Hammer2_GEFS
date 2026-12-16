@@ -9,6 +9,7 @@ TESTS= ${TESTS1} ${TESTS2}
 FILEOPS_MNT=	/mnt/regress-fileops-${FS}
 FILEOPS_PROG=	${.OBJDIR}/../fileops
 CLEANFILES=	diskimage vnd
+DISK_MB?=	64
 
 .poison !defined (MOUNT)
 .poison !defined (NEWFS)
@@ -16,7 +17,7 @@ CLEANFILES=	diskimage vnd
 .PHONY: disk mount unconfig clean
 
 disk: unconfig
-	dd if=/dev/urandom of=diskimage bs=1M count=64
+	dd if=/dev/urandom of=diskimage bs=1M count=${DISK_MB}
 	vnconfig diskimage >vnd
 	${NEWFS} /dev/r$$(<vnd)c
 

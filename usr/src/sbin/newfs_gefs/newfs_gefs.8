@@ -1,0 +1,53 @@
+.\"	$OpenBSD$
+.\"
+.\" Public domain.
+.Dd $Mdocdate: December 14 2026 $
+.Dt NEWFS_GEFS 8
+.Os
+.Sh NAME
+.Nm newfs_gefs
+.Nd construct a new GEFS file system
+.Sh SYNOPSIS
+.Nm newfs_gefs
+.Op Fl F
+.Op Fl T Ar disktype
+.Ar special
+.Sh DESCRIPTION
+The
+.Nm
+utility creates an empty GEFS file system on
+.Ar special ,
+destroying any data it holds.
+.Ar special
+is the name of a disk partition such as
+.Pa sd0d ,
+a raw device, or a partition given by disklabel UID.
+It must be larger than 128 megabytes.
+.Pp
+The first 16 kilobytes of the partition are never written, so a
+partition boot record and disklabel there are kept.
+The superblock follows, then one megabyte that the file system never uses:
+on amd64,
+.Xr installboot 8
+writes the BIOS second stage
+.Xr boot 8
+there when the root file system is gefs.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl F
+.Ar special
+is a regular file holding a file system image.
+.It Fl T Ar disktype
+Use the entry for
+.Ar disktype
+in
+.Pa /etc/disktab
+if the disk has no label.
+.El
+.Sh SEE ALSO
+.Xr disklabel 8 ,
+.Xr gefs 8 ,
+.Xr installboot 8 ,
+.Xr mount_gefs 8 ,
+.Xr newfs 8

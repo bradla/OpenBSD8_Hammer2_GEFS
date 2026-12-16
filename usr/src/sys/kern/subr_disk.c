@@ -1344,6 +1344,20 @@ dk_mountroot(void)
 		}
 		break;
 #endif
+#ifdef GEFS
+	case FS_GEFS:
+		{
+		/*
+		 * weak: a gefs tree without gefs_mountroot() (load.c)
+		 * still links; it just can't be the root file system.
+		 */
+		extern int gefs_mountroot(void) __attribute__((weak));
+		if (gefs_mountroot == NULL)
+			panic("gefs root: kernel has no gefs_mountroot");
+		mountrootfn = gefs_mountroot;
+		}
+		break;
+#endif
 	default:
 #ifdef FFS
 		{

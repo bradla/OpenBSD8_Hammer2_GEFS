@@ -76,6 +76,11 @@ static struct vfsconf vfsconflist[] = {
 	    sizeof(struct msdosfs_args) },
 #endif
 
+#ifdef GEFS
+        { &gefs_vfsops, MOUNT_GEFS, 4, 0, MNT_LOCAL | MNT_SWAPPABLE,
+	    sizeof(struct gefs_args) },
+#endif
+
 #ifdef NFSCLIENT
         { &nfs_vfsops, MOUNT_NFS, 2, 0, MNT_SWAPPABLE,
 	    sizeof(struct nfs_args) },

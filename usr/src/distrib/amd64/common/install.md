@@ -1,4 +1,4 @@
-#	$OpenBSD: install.md,v 1.66 2025/03/29 14:26:41 kn Exp $
+#	$OpenBSD: install.md,v 1.67 2026/09/19 17:07:29 deraadt Exp $
 #
 # Copyright (c) 1996 The NetBSD Foundation, Inc.
 # All rights reserved.
@@ -36,16 +36,24 @@ MDXAPERTURE=2
 MDXDM=y
 NCPU=$(sysctl -n hw.ncpufound)
 
-# Two reasons to prefer GPT instead of MBR
-grep -q -e '^efifb0 at mainbus0' -e '^acpi0 at bios0: ACPI [5-9]\.' \
-    $DMESGBOOT && MDEFI=y
+# Shall we prefer GPT instead of MBR?
+grep -q -e '^efi0 at bios0' $DMESGBOOT && MDEFI=y
 
 md_installboot() {
-	# HAMMER2 root: bootblocks and stage2 live on the small FFS boot
-	# partition ('a', mounted /boot); stage files come from the hammer2
-	# root's /usr/mdec.  Stage2 (with the hammer2 libsa driver) then
+	# HAMMER2/GEFS root: bootblocks and stage2 live on the small FFS boot
+	# partition ('a', mounted /boot); stage files come from the root's
+	# /usr/mdec.  Stage2 (with the hammer2 and gefs libsa drivers) then
 	# chains to /bsd on the root via /boot/etc/boot.conf.
-	if [[ $ROOTFSTYPE == hammer2 ]]; then
+	# A gefs root has no /boot partition (see gefs_autolayout) and
+	# takes the normal path below; installboot handles gefs itself.
+	if [[ $ROOTFSTYPE == @(hammer2|gefs) ]] &&
+	    mount | grep -q ' on /mnt/boot type ffs '; then
+		# On GPT installboot copies the EFI loaders instead, and only
+		# looks for them in usr/mdec below the -r directory.
+		if disk_has ${1} gpt efisys; then
+			mkdir -p /mnt/boot/usr/mdec
+			cp /mnt/usr/mdec/BOOT{IA32,X64}.EFI /mnt/boot/usr/mdec/
+		fi
 		if ! installboot -cr /mnt/boot ${1} \
 		    /mnt/usr/mdec/biosboot /mnt/usr/mdec/boot; then
 			echo "\nFailed to install bootblocks."

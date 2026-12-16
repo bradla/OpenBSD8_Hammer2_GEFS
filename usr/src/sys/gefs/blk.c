@@ -25,19 +25,36 @@
 #include "dat.h"
 #include "fns.h"
 
-vlong	gefs_blkalloc_lk(Arena*, int);
-vlong	gefs_blkalloc(int, uint, int);
-int	gefs_blkdealloc_lk(Arena*, vlong);
+vlong	gefs_blkalloc_lk(Gefs*, Arena*, int, int);
+vlong	gefs_blkalloc(Gefs*, int, uint, int);
+int	gefs_blkdealloc_lk(Gefs*, Arena*, vlong);
 Blk*	gefs_initblk(Blk*, vlong, vlong, int);
-int	gefs_readblk(Blk*, struct buf*, Bptr, int);
+int	gefs_readblk(Gefs*, Blk*, struct buf*, Bptr, int);
+
+int gefs_nfreeb, gefs_nkillb;
 
 enum {
 	Emask,
 	Ectr,
 };
 
+/*
+ * Who may use the last blocks of an arena. File data stops at the
+ * reserve, so that there is room for what it takes to delete files
+ * and to sync: without that, a full file system could never be made
+ * less full. The allocation log comes last of all, because blocks
+ * can't even be freed without it.
+ */
+enum {
+	Rdat,
+	Rmeta,
+	Rlog,
+
+	Logresv	= 8*Blksz,	/* left for the log, in each arena */
+};
+
 Blk*
-gefs_cget(uvlong addr)
+gefs_cget(Gefs *fs, uvlong addr)
 {
 	uint32_t h;
 	Blk *p;
@@ -54,9 +71,10 @@ gefs_cget(uvlong addr)
 }
 
 void
-gefs_pin(Blk *b)
+gefs_pin(Gefs *fs, Blk *b)
 {
 	uint32_t h;
+	int s;
 
 	if(gefs_checkflag(b, Bpin, 0))
 		return;
@@ -66,10 +84,18 @@ gefs_pin(Blk *b)
 	b->cnext = fs->bpin[h];
 	fs->bpin[h] = b;
 	rw_exit(&fs->bpinlk);
+
+	/* gefs_bread() can share it now */
+	s = splbio();
+	if(ISSET(b->b->b_flags, B_WANTED)){
+		CLR(b->b->b_flags, B_WANTED);
+		wakeup(b->b);
+	}
+	splx(s);
 }
 
 void
-gefs_unpin(Blk *b)
+gefs_unpin(Gefs *fs, Blk *b)
 {
 	uint32_t h;
 	Blk **pp;
@@ -107,19 +133,41 @@ gefs_setflag(Blk *b, int set, int clr)
 }
 
 void
-gefs_syncblk(Blk *b)
+gefs_syncblk(Gefs *fs, Blk *b)
 {
 	bassert(b, gefs_checkflag(b, Bfinal, 0));
 	bassert(b, b->bp.addr >= 0);
 	tracex("syncblk", b->bp, b->type, -1);
-	if(gefs_rawio(b, B_WRITE) != 0)
+	if(gefs_rawio(fs, b, B_WRITE) != 0)
 		panic("%s: write @%llx", Eio, b->bp.addr);
 	gefs_setflag(b, 0, Bdirty);
 }
 
+/*
+ * A Blk goes when its last user drops it, but the buffer stays in the
+ * buffer cache. To checksum it again each time it is used costs more than
+ * everything else, so remember in the buffer what its checksum is. These
+ * fields are for nfs, and nobody else looks at them in a buffer of a disk.
+ *
+ * Only for blocks of data and of the tree: they don't change once they have
+ * a checksum. A buffer starts with 0, "not known", and is freed with the
+ * block; gefs_bread() clears it when it reads from the disk.
+ */
+static void
+gefs_setsum(struct buf *buf, uvlong h)
+{
+	buf->b_validoff = (int)(h & 0xffffffff);
+	buf->b_validend = (int)(h >> 32);
+}
+
+static uvlong
+gefs_getsum(struct buf *buf)
+{
+	return (uvlong)(uint)buf->b_validend << 32 | (uint)buf->b_validoff;
+}
 
 int
-gefs_readblk(Blk *b, struct buf *buf, Bptr bp, int flg)
+gefs_readblk(Gefs *fs, Blk *b, struct buf *buf, Bptr bp, int flg)
 {
 	vlong xh, ck;
 	char *p;
@@ -142,6 +190,12 @@ gefs_readblk(Blk *b, struct buf *buf, Bptr bp, int flg)
 	b->type = (flg&GBraw) ? Tdat : UNPACK16(b->b->b_data+0);
 	switch(b->type){
 	default:
+		if(flg & GBnochk){
+			/* probing (at mount): not a gefs block, fail softly */
+			printf("gefs: block @%llx has unknown type %d, not gefs?\n",
+			    bp.addr, b->type);
+			return EINVAL;
+		}
 		gefs_broke("invalid block type %d @%llx", b->type, bp.addr);
 		break;
 	case Tdat:
@@ -177,14 +231,21 @@ gefs_readblk(Blk *b, struct buf *buf, Bptr bp, int flg)
 	if(b->type == Tlog || b->type == Tdlist){
 		xh = b->logh;
 		ck = gefs_bufhash(b->data, b->logsz);
+	}else if(bp.hash != 0 && gefs_getsum(buf) == bp.hash){
+		/* still in memory since it was checked or made */
+		return 0;
 	}else{
+		Pstart(t0);
 		xh = bp.hash;
 		ck = gefs_blkhash(b);
+		Pend(PFhash, t0);
 	}
 	if((flg&GBnochk) == 0 && ck != xh){
-		printf("invalid block hash: %llx %llx != %llx", bp.addr, xh, ck);
+		printf("gefs: invalid block hash: %llx %llx != %llx\n", bp.addr, xh, ck);
 		return EIO;
 	}
+	if(b->type == Tdat || b->type == Tpivot || b->type == Tleaf)
+		gefs_setsum(buf, ck);
 	return 0;
 }
 
@@ -194,7 +255,7 @@ gefs_readblk(Blk *b, struct buf *buf, Bptr bp, int flg)
  * HACK HACK HACK
  */
 int
-gefs_rawio(Blk *b, int rw)
+gefs_rawio(Gefs *fs, Blk *b, int rw)
 {
 	struct buf *bp;
 	int s;
@@ -215,8 +276,80 @@ gefs_rawio(Blk *b, int rw)
 	return biowait(bp);
 }
 
+/*
+ * gefs_rawio() marks the buffer as raw. That is right for the log
+ * buffers, but others go back to the buffer cache.
+ */
+void
+gefs_unraw(Blk *b)
+{
+	CLR(b->b->b_flags, B_RAW);
+}
+
+/*
+ * Write one block that is held by somebody, and so can't be written
+ * by the buffer cache.
+ */
+static void
+gefs_flushheld(Gefs *fs, Blk *b)
+{
+	int s;
+
+	s = splbio();
+	buf_undirty(b->b);
+	splx(s);
+	if(gefs_rawio(fs, b, B_WRITE) != 0)
+		panic("%s: write @%llx", Eio, b->bp.addr);
+	gefs_unraw(b);
+	gefs_setflag(b, 0, Bdirty);
+}
+
+/*
+ * Wait until everything that was written so far is on the disk.
+ * The caller holds mutlk, so that no new blocks are made, and none
+ * is half filled in. A reader may hold any block at any time; its
+ * buffer is busy then, and has to be written from here.
+ */
+void
+gefs_flushdev(Gefs *fs)
+{
+	int i, s, dirty;
+	Blk *b;
+
+	do{
+		dirty = 0;
+		for(i = 0; i < nelem(fs->bpin); i++){
+		Again:
+			rw_enter(&fs->bpinlk, RW_READ);
+			for(b = fs->bpin[i]; b != NULL; b = b->cnext)
+				if(gefs_checkflag(b, Bdirty, 0) ||
+				    ISSET(b->b->b_flags, B_DELWRI))
+					break;
+			if(b != NULL)
+				gefs_holdblk(b);
+			rw_exit(&fs->bpinlk);
+			if(b != NULL){
+				gefs_flushheld(fs, b);
+				gefs_dropblk(fs, b);
+				dirty = 1;
+				goto Again;
+			}
+		}
+		vflushbuf(fs->dev, 0);
+		s = splbio();
+		vwaitforio(fs->dev, 0, "gefsflush", INFSLP);
+		if(!LIST_EMPTY(&fs->dev->v_dirtyblkhd)){
+			/* somebody is just reading it in */
+			dirty = 1;
+			tsleep_nsec(&fs->dev, PRIBIO, "gefsdirty",
+			    MSEC_TO_NSEC(1));
+		}
+		splx(s);
+	}while(dirty);
+}
+
 Arena*
-gefs_pickarena(uint ty, uint hint, int tries)
+gefs_pickarena(Gefs *fs, uint ty, uint hint, int tries)
 {
 	uint n, r;
 
@@ -229,7 +362,7 @@ gefs_pickarena(uint ty, uint hint, int tries)
 }
 
 Arena*
-gefs_getarena(vlong b)
+gefs_getarena(Gefs *fs, vlong b)
 {
 	int hi, lo, mid;
 	vlong alo, ahi;
@@ -329,7 +462,7 @@ gefs_grabrange(Avltree *t, vlong off, vlong len)
 }
 
 Blk*
-gefs_mklogblk(Arena *a, vlong o)
+gefs_mklogblk(Gefs *fs, Arena *a, vlong o)
 {
 	Blk *lb;
 
@@ -352,7 +485,7 @@ gefs_mklogblk(Arena *a, vlong o)
  * recursion.
  */
 int
-gefs_logappend(Arena *a, vlong off, vlong len, int op)
+gefs_logappend(Gefs *fs, Arena *a, vlong off, vlong len, int op)
 {
 	vlong o, start, end;
 	Blk *lb;
@@ -383,14 +516,14 @@ gefs_logappend(Arena *a, vlong off, vlong len, int op)
 	 * and chaining.
 	 */
 	if(lb->logsz >= Logspc - Logslop){
-		o = gefs_blkalloc_lk(a, 0);
+		o = gefs_blkalloc_lk(fs, a, 0, Rlog);
 		if(o == -1)
 			return ENOSPC;
 		p = lb->data + lb->logsz;
 		PACK64(p, o|LogAlloc1);
 		lb->logsz += 8;
 		lb->logp = (Bptr){o, -1, -1};
-		lb = gefs_mklogblk(a, o);
+		lb = gefs_mklogblk(fs, a, o);
 	}
 	if(len == Blksz){
 		if(op == LogAlloc)
@@ -408,10 +541,10 @@ gefs_logappend(Arena *a, vlong off, vlong len, int op)
 	}
 	if(lb != a->logtl){
 		gefs_finalize(lb);
-		gefs_syncblk(lb);
+		gefs_syncblk(fs, lb);
 		gefs_finalize(a->logtl);
-		gefs_syncblk(a->logtl);
-		gefs_dropblk(a->logtl);
+		gefs_syncblk(fs, a->logtl);
+		gefs_dropblk(fs, a->logtl);
 		a->logtl = lb;
 		a->nlog++;
 	}
@@ -419,7 +552,7 @@ gefs_logappend(Arena *a, vlong off, vlong len, int op)
 }
 
 void
-gefs_loadlog(Arena *a, Bptr bp)
+gefs_loadlog(Gefs *fs, Arena *a, Bptr bp)
 {
 	vlong ent, off, len, gen;
 	int op, i, n;
@@ -434,9 +567,9 @@ gefs_loadlog(Arena *a, Bptr bp)
 		bassert(b, gefs_checkflag(b, Bstatic, Bpin));
 		gefs_holdblk(b);
 		b->bp.addr = bp.addr;
-		if(gefs_rawio(b, B_READ) != 0)
+		if(gefs_rawio(fs, b, B_READ) != 0)
 			gefs_broke("%s: log @%llx", Eio, bp.addr);
-		gefs_readblk(b, nil, bp, 0);
+		gefs_readblk(fs, b, nil, bp, 0);
 		dprint("\tload %llx chain %llx\n", bp.addr, b->logp.addr);
 		a->nlog++;
 		for(i = 0; i < b->logsz; i += n){
@@ -457,7 +590,7 @@ gefs_loadlog(Arena *a, Bptr bp)
 						gefs_setflag(b, Bdirty, 0);
 						return;
 					}
-					gefs_dropblk(b);
+					gefs_dropblk(fs, b);
 					return;
 				}
 				break;
@@ -487,21 +620,21 @@ gefs_loadlog(Arena *a, Bptr bp)
 			return;
 		}
 		bp = b->logp;
-		gefs_dropblk(b);
+		gefs_dropblk(fs, b);
 	}
 }
 
 void
-gefs_flushlog(Arena *a)
+gefs_flushlog(Gefs *fs, Arena *a)
 {
 	if(gefs_checkflag(a->logtl, 0, Bdirty|Bstatic))
 		return;
 	gefs_finalize(a->logtl);
-	gefs_syncblk(a->logtl);
+	gefs_syncblk(fs, a->logtl);
 }
 
 int
-gefs_compresslog(Arena *a)
+gefs_compresslog(Gefs *fs, Arena *a)
 {
 	int i, nr, nblks, nlog;
 	vlong sz, *blks;
@@ -509,7 +642,7 @@ gefs_compresslog(Arena *a)
 	Arange *r;
 	char *p;
 
-	gefs_flushlog(a);
+	gefs_flushlog(fs, a);
 	/*
 	 * Prepare what we're writing back.
 	 * Arenas must be sized so that we can
@@ -534,11 +667,16 @@ gefs_compresslog(Arena *a)
 	 * splitting or inserting new ones.
 	 */
 	nblks = (sz+Logspc)/(Logspc - Logslop) + 16*nr/(Logspc-Logslop) + 1;
-	if((blks = malloc(nblks*sizeof(vlong), M_TEMP, M_ZERO)) == nil)
+	if((blks = malloc(nblks*sizeof(vlong), M_TEMP, M_WAITOK|M_ZERO)) == nil)
 		return ENOMEM;
 	for(i = 0; i < nblks; i++){
-		blks[i] = gefs_blkalloc_lk(a, 1);
+		blks[i] = gefs_blkalloc_lk(fs, a, 1, Rmeta);
 		if(blks[i] == -1){
+			/* not logged yet: just put them back */
+			while(--i >= 0){
+				gefs_freerange(a->free, blks[i], Blksz);
+				a->used -= Blksz;
+			}
 			free(blks, M_TEMP, nblks*sizeof(vlong));
 			return ENOSPC;
 		}
@@ -546,15 +684,15 @@ gefs_compresslog(Arena *a)
 
 	/* fill up the log with the ranges from the tree */
 	i = 0;
-	b = gefs_mklogblk(a, blks[i++]);
+	b = gefs_mklogblk(fs, a, blks[i++]);
 	for(r = (Arange*)avlmin(a->free); r != nil; r = (Arange*)avlnext((Avl*)r)){
 		if(b->logsz >= Logspc - Logslop){
 			b->logp = (Bptr){blks[i], -1, -1};
 			gefs_finalize(b);
-			gefs_syncblk(b);
-			gefs_dropblk(b);
+			gefs_syncblk(fs, b);
+			gefs_dropblk(fs, b);
 			nlog++;
-			b = gefs_mklogblk(a, blks[i++]);
+			b = gefs_mklogblk(fs, a, blks[i++]);
 		}
 		p = b->data + b->logsz;
 		PACK64(p+0, r->off|LogFree);
@@ -562,7 +700,7 @@ gefs_compresslog(Arena *a)
 		b->logsz += 16;
 	}
 	gefs_finalize(b);
-	gefs_syncblk(b);	/* panic on failure */
+	gefs_syncblk(fs, b);	/* panic on failure */
 
 	/*
 	 * now we have a valid freelist, and we can start
@@ -573,7 +711,7 @@ gefs_compresslog(Arena *a)
 	 * old logtl before we free the old blocks, because
 	 * deallocating a block may require another block.
 	 */
-	gefs_dropblk(a->logtl);
+	gefs_dropblk(fs, a->logtl);
 	a->loghd = (Bptr){blks[0], -1, -1};
 	a->logtl = b;	/* written back by sync() later */
 	a->nlog = nlog;
@@ -581,15 +719,15 @@ gefs_compresslog(Arena *a)
 
 	/* May add blocks to new log */
 	for(; i < nblks; i++)
-		gefs_blkdealloc_lk(a, blks[i]);
+		gefs_blkdealloc_lk(fs, a, blks[i]);
 	free(blks, M_TEMP, nblks*sizeof(vlong));
 	return 0;
 }
 
 int
-gefs_logbarrier(Arena *a, vlong gen)
+gefs_logbarrier(Gefs *fs, Arena *a, vlong gen)
 {
-	return gefs_logappend(a, gen<<8, 0, LogSync);
+	return gefs_logappend(fs, a, gen<<8, 0, LogSync);
 }
 
 /*
@@ -599,10 +737,10 @@ gefs_logbarrier(Arena *a, vlong gen)
  * the alloc log.
  */
 vlong
-gefs_blkalloc_lk(Arena *a, int seq)
+gefs_blkalloc_lk(Gefs *fs, Arena *a, int seq, int resv)
 {
 	Arange *r;
-	vlong b;
+	vlong b, keep;
 
 	if(seq)
 		r = (Arange*)avlmin(a->free);
@@ -610,7 +748,13 @@ gefs_blkalloc_lk(Arena *a, int seq)
 		r = (Arange*)avlmax(a->free);
 	if(r == nil)
 		return -1;
-	if(!fs->usereserve && a->size - a->used <= a->reserve)
+	if(resv == Rlog)
+		keep = 0;
+	else if(resv == Rmeta || fs->usereserve)
+		keep = Logresv;
+	else
+		keep = a->reserve;
+	if(a->size - a->used <= keep)
 		return -1;
 
 	/*
@@ -639,7 +783,7 @@ gefs_blkalloc_lk(Arena *a, int seq)
 }
 
 int
-gefs_blkdealloc_lk(Arena *a, vlong ba)
+gefs_blkdealloc_lk(Gefs *fs, Arena *a, vlong ba)
 {
 	struct buf *b;
 	int err;
@@ -649,15 +793,55 @@ gefs_blkdealloc_lk(Arena *a, vlong ba)
 		SET(b->b_flags, B_INVAL);
 		brelse(b);
 	}
-	if((err = gefs_logappend(a, ba, Blksz, LogFree)) != 0)
+	if((err = gefs_logappend(fs, a, ba, Blksz, LogFree)) != 0)
 		return err;
 	gefs_freerange(a->free, ba, Blksz);
 	a->used -= Blksz;
 	return 0;
 }
 
+/*
+ * Give back a block that nothing points to any more, neither in
+ * memory nor on disk.
+ */
+void
+gefs_blkdealloc(Gefs *fs, vlong ba)
+{
+	Arena *a;
+
+	a = gefs_getarena(fs, ba);
+	rw_enter(&a->lk, RW_WRITE);
+	if(gefs_blkdealloc_lk(fs, a, ba) != 0){
+		printf("gefs: dealloc failed\n");
+		atomic_add_int_nv(&fs->rdonly, 1);
+	}
+	rw_exit(&a->lk);
+}
+
+/*
+ * Is the free space down to num/den of the reserve? Reads the
+ * counters without the arena locks: this is an early warning, the
+ * allocator has the final say.
+ */
+int
+gefs_lowspace(Gefs *fs, vlong need, int num, int den)
+{
+	vlong avail, resv;
+	Arena *a;
+	int i;
+
+	avail = -need;
+	resv = 0;
+	for(i = 0; i < fs->narena; i++){
+		a = &fs->arenas[i];
+		avail += a->size - a->used;
+		resv += a->reserve;
+	}
+	return avail <= resv / den * num;
+}
+
 vlong
-gefs_blkalloc(int ty, uint hint, int seq)
+gefs_blkalloc(Gefs *fs, int ty, uint hint, int seq)
 {
 	Arena *a;
 	vlong b;
@@ -665,7 +849,7 @@ gefs_blkalloc(int ty, uint hint, int seq)
 
 	tries = 0;
 Again:
-	a = gefs_pickarena(ty, hint, tries);
+	a = gefs_pickarena(fs, ty, hint, tries);
 	/*
 	 * Loop through the arena up to 2 times.
 	 * The first pass tries to find an arena
@@ -680,12 +864,14 @@ Again:
 			goto Again;
 	}else
 		rw_enter(&a->lk, RW_WRITE);
-	b = gefs_blkalloc_lk(a, seq);
+	b = gefs_blkalloc_lk(fs, a, seq, (ty == Tdat) ? Rdat : Rmeta);
 	if(b == -1){
 		rw_exit(&a->lk);
 		goto Again;
 	}
-	if(gefs_logappend(a, b, Blksz, LogAlloc) != 0){
+	if(gefs_logappend(fs, a, b, Blksz, LogAlloc) != 0){
+		gefs_freerange(a->free, b, Blksz);
+		a->used -= Blksz;
 		rw_exit(&a->lk);
 		return -1;
 	}
@@ -699,6 +885,7 @@ gefs_initblk(Blk *b, vlong bp, vlong gen, int ty)
 	char *d;
 
 	d = b->b->b_data;
+	gefs_setsum(b->b, 0);
 	b->type = ty;
 	b->bp.addr = bp;
 	b->bp.hash = -1;
@@ -735,43 +922,43 @@ gefs_initblk(Blk *b, vlong bp, vlong gen, int ty)
 }
 
 Blk*
-gefs_newdblk(Tree *t, vlong hint, int seq)
+gefs_newdblk(Gefs *fs, Tree *t, vlong hint, int seq)
 {
 	vlong bp;
 	Blk *b;
 
-	if((bp = gefs_blkalloc(Tdat, hint, seq)) == -1)
+	if((bp = gefs_blkalloc(fs, Tdat, hint, seq)) == -1)
 		return NULL;
 	b = malloc(sizeof(Blk), M_TEMP, M_WAITOK|M_ZERO);
 	b->ref = 1;
 	b->b = getblk(fs->dev, bp/DEV_BSIZE, Blksz, 0, INFSLP);
 	gefs_initblk(b, bp, t->memgen, Tdat);
-	gefs_pin(b);
+	gefs_pin(fs, b);
 	return b;
 }
 
 Blk*
-gefs_newblk(Tree *t, int ty)
+gefs_newblk(Gefs *fs, Tree *t, int ty)
 {
 	vlong bp;
 	Blk *b;
 
-	if((bp = gefs_blkalloc(ty, 0, 0)) == -1)
+	if((bp = gefs_blkalloc(fs, ty, 0, 0)) == -1)
 		return NULL;
 	b = malloc(sizeof(Blk), M_TEMP, M_WAITOK|M_ZERO);
 	b->ref = 1;
 	b->b = getblk(fs->dev, bp/DEV_BSIZE, Blksz, 0, INFSLP);
 	gefs_initblk(b, bp, t->memgen, ty);
-	gefs_pin(b);
+	gefs_pin(fs, b);
 	return b;
 }
 
 Blk*
-gefs_dupblk(Tree *t, Blk *b)
+gefs_dupblk(Gefs *fs, Tree *t, Blk *b)
 {
 	Blk *r;
 
-	if((r = gefs_newblk(t, b->type)) == nil)
+	if((r = gefs_newblk(fs, t, b->type)) == nil)
 		return nil;
 
 	tracex("dup" , b->bp, b->type, t->gen);
@@ -783,7 +970,7 @@ gefs_dupblk(Tree *t, Blk *b)
 	r->logsz = b->logsz;
 	r->alloced = getcallerpc(&t);
 	memcpy(r->b->b_data, b->b->b_data, Blksz);
-	gefs_pin(r);
+	gefs_pin(fs, r);
 	return r;
 }
 
@@ -824,27 +1011,83 @@ gefs_finalize(Blk *b)
 	}
 
 	b->bp.hash = gefs_blkhash(b);
+	if(b->type == Tdat || b->type == Tpivot || b->type == Tleaf)
+		gefs_setsum(b->b, b->bp.hash);
 	gefs_setflag(b, Bdirty|Bfinal, 0);
 }
 
-Blk*
-gefs_getblk(Bptr bp, int flg, int *err)
+/*
+ * Like bread(), but don't insist on getting the buffer: whoever has
+ * it may have pinned it meanwhile, and then it is to be shared. It
+ * may even be in limbo, where it stays until all readers are gone,
+ * including the one that is waiting here.
+ * Returns the pinned block, or NULL with either *err or *bufp set.
+ */
+static Blk*
+gefs_bread(Gefs *fs, vlong addr, struct buf **bufp, int *err)
 {
 	struct buf *buf;
 	Blk *b;
+	int s;
 
-	if((b = gefs_cget(bp.addr)) != NULL)
-		return b;
+	*err = 0;
+	*bufp = NULL;
+	while(1){
+		if((b = gefs_cget(fs, addr)) != NULL)
+			return b;
+		s = splbio();
+		buf = incore(fs->dev, addr/DEV_BSIZE);
+		if(buf != NULL && ISSET(buf->b_flags, B_BUSY)){
+			SET(buf->b_flags, B_WANTED);
+			tsleep_nsec(buf, PRIBIO+1, "gefsbuf", MSEC_TO_NSEC(20));
+			splx(s);
+			continue;
+		}
+		splx(s);
+		buf = getblk(fs->dev, addr/DEV_BSIZE, Blksz, 0, MSEC_TO_NSEC(20));
+		if(buf != NULL)
+			break;
+	}
+	if(!ISSET(buf->b_flags, B_DONE|B_DELWRI)){
+		Pnote(PFdisk);
+		gefs_setsum(buf, 0);
+		SET(buf->b_flags, B_READ);
+		bcstats.pendingreads++;
+		bcstats.numreads++;
+		VOP_STRATEGY(fs->dev, buf);
+		curproc->p_ru.ru_inblock++;
+		if((*err = biowait(buf)) != 0){
+			brelse(buf);
+			return NULL;
+		}
+	}
+	*bufp = buf;
+	return NULL;
+}
+
+Blk*
+gefs_getblk(Gefs *fs, Bptr bp, int flg, int *err)
+{
+	struct buf *buf;
+	Blk *b;
+	Pstart(t0);
+
 	/*
 	 * this sucks a bit; we keep the pinned, until we drop it;
 	 * we're exclusive, but we don't need to be.
 	 */
-	if((*err = bread(fs->dev, bp.addr/DEV_BSIZE, Blksz, &buf)) != 0)
+	if((b = gefs_bread(fs, bp.addr, &buf, err)) != NULL){
+		Pnote(PFshared);
+		Pend(PFgetblk, t0);
+		return b;
+	}
+	Pend(PFbuf, t0);
+	if(*err != 0)
 		return nil;
 	b = emalloc(sizeof(Blk), 1);
 	b->ref = 1;
 	b->b = buf;
-	if((*err = gefs_readblk(b, buf, bp, flg)) != 0){
+	if((*err = gefs_readblk(fs, b, buf, bp, flg)) != 0){
 		brelse(buf);
 		free(b, M_TEMP, sizeof(Blk));
 		return nil;
@@ -852,7 +1095,8 @@ gefs_getblk(Bptr bp, int flg, int *err)
 	b->bp.hash = bp.hash;
 	b->bp.gen = bp.gen;
 	b->alloced = getcallerpc(&bp);
-	gefs_pin(b);
+	gefs_pin(fs, b);
+	Pend(PFgetblk, t0);
 	return b;
 }
 
@@ -866,7 +1110,7 @@ gefs_holdblk(Blk *b)
 }
 
 void
-gefs_dropblk(Blk *b)
+gefs_dropblk(Gefs *fs, Blk *b)
 {
 	if(b == nil)
 		return;
@@ -875,12 +1119,14 @@ gefs_dropblk(Blk *b)
 	/* preallocated log buffers are never freed */
 	if(gefs_checkflag(b, Bstatic, 0))
 		return;
-	gefs_unpin(b);
+	Pstart(t0);
+	gefs_unpin(fs, b);
 	if(gefs_checkflag(b, Bdirty, 0))
 		bdwrite(b->b);
 	else
 		brelse(b->b);
 	free(b, M_TEMP, sizeof(Blk));
+	Pend(PFdropblk, t0);
 }
 
 ushort
@@ -897,7 +1143,7 @@ gefs_blkfill(Blk *b)
 }
 
 void
-gefs_limbo(int op, Limbo *l)
+gefs_limbo(Gefs *fs, int op, Limbo *l)
 {
 	Limbo *p;
 	ulong ge;
@@ -915,45 +1161,47 @@ gefs_limbo(int op, Limbo *l)
 }
 
 void
-gefs_freeblk(Tree *t, Blk *b)
+gefs_freeblk(Gefs *fs, Tree *t, Blk *b)
 {
 	if(t == &fs->snap || (t != nil && b->bp.gen < t->memgen)){
 		tracex("killb", b->bp, getcallerpc(&t), -1);
-		gefs_killblk(t, b->bp);
+		gefs_killblk(fs, t, b->bp);
 		return;
 	}
 	tracex("freeb", b->bp, getcallerpc(&t), -1);
 	gefs_setflag(b, Blimbo, 0);
 	gefs_holdblk(b);
 	bassert(b, atomic_load_int(&b->ref) > 1);
-	gefs_limbo(DFblk, (Limbo*)b);
+	gefs_limbo(fs, DFblk, (Limbo*)b);
 }
 
 void
-gefs_freebp(Tree *t, Bptr bp)
+gefs_freebp(Gefs *fs, Tree *t, Bptr bp)
 {
 	Bfree *f;
 
 	if(t == &fs->snap || (t != nil && bp.gen < t->memgen)){
+		gefs_nkillb++;					/* debug */
 		tracex("killb", bp, getcallerpc(&t), -1);
-		gefs_killblk(t, bp);
+		gefs_killblk(fs, t, bp);
 		return;
 	}
+	gefs_nfreeb++;						/* debug */
 	tracex("freeb", bp, getcallerpc(&t), -1);
 	f = malloc(sizeof(Bfree), M_TEMP, M_WAITOK|M_ZERO);
 	f->bp = bp;
-	gefs_limbo(DFbp, (Limbo*)f);
+	gefs_limbo(fs, DFbp, (Limbo*)f);
 }
 
 void
-gefs_epochstart(void)
+gefs_epochstart(Gefs *fs)
 {
 	atomic_add_int_nv(&fs->epoch, Ectr);
 	membar_enter();
 }
 
 void
-gefs_epochend(void)
+gefs_epochend(Gefs *fs)
 {
 	ulong e;
 
@@ -965,24 +1213,22 @@ gefs_epochend(void)
 }
 
 int
-gefs_epochclean(void)
+gefs_epochclean(Gefs *fs)
 {
 	ulong c, e, ge;
 	int delay;
 	vlong ba;
 	Limbo *p, *n;
-	Dlist *dl;
 	Blk *b;
 	Bfree *f;
-	Arena *a;
 
 	if(rw_enter(&fs->epochlk, RW_WRITE|RW_NOSLEEP) != 0)
 		return 0;
 	delay = 0;
+Again:
 	c = atomic_load_int(&fs->nlimbo);
 	e = atomic_load_int(&fs->epoch);
 	ge = e & Emask;
-Again:
 	if((e & ~Emask) != 0){
 		if(c < 128 /*fs->cmax/4*/){
 			rw_exit(&fs->epochlk);
@@ -1003,13 +1249,14 @@ Again:
 	 */
 	p = atomic_swap_ptr(&fs->limbo[(ge+1)&Emask], nil);
 	acasl(&fs->epoch, e, (ge+1)&Emask);
+	fs->waitok = 1;
 	rw_exit(&fs->epochlk);
 
 	for(; p != nil; p = n){
 		n = p->next;
 		switch(p->op){
 		case DFclose:
-			gefs_closesnap((Tree*)p);
+			gefs_closesnap(fs, (Tree*)p);
 			break;
 		case DFtree:
 			free(p, M_TEMP, sizeof(Tree));
@@ -1019,32 +1266,15 @@ Again:
 			break;
 		case DFbp:
 			f = (Bfree*)p;
-			a = gefs_getarena(f->bp.addr);
-			rw_enter(&a->lk, RW_WRITE);
-			if(gefs_blkdealloc_lk(a, f->bp.addr) != 0) {
-				printf("dealloc failed\n");
-				atomic_add_int_nv(&fs->rdonly, 1);
-			}
-			rw_exit(&a->lk);
+			gefs_blkdealloc(fs, f->bp.addr);
 			free(f, M_TEMP, sizeof(Bfree));
 			break;
 		case DFblk:
 			b = (Blk*)p;
 			ba = b->bp.addr;
-			a = gefs_getarena(ba);
 			gefs_setflag(b, Bfreed, Bdirty|Blimbo);
-			gefs_dropblk(b);
-			rw_enter(&a->lk, RW_WRITE);
-			if (gefs_blkdealloc_lk(a, ba) != 0) {
-				printf("dealloc failed\n");
-				atomic_add_int_nv(&fs->rdonly, 1);
-			}
-			rw_exit(&a->lk);
-			break;
-		case DFdlist:
-			dl = (Dlist*)p;
-			gefs_freedl(dl, 1);
-			free(dl, M_TEMP, sizeof(Dlist));
+			gefs_dropblk(fs, b);
+			gefs_blkdealloc(fs, ba);
 			break;
 		default:
 			panic("limbo list");
@@ -1055,12 +1285,14 @@ Again:
 }
 
 void
-gefs_enqueue(Blk *b)
+gefs_enqueue(Gefs *fs, Blk *b)
 {
 	assert(gefs_checkflag(b, Bdirty, Bqueued|Bstatic));
 	assert(b->bp.addr >= 0);
 	assert(b->ref == 1);
+	Pstart(t0);
 	gefs_finalize(b);
+	Pend(PFfinal, t0);
 //	bawrite(b->b);
 //	printf("enqueue %llx type %d gen %lld\n", b->bp.addr, b->type, b->bp.gen);
 //	gefs_syncblk(b);

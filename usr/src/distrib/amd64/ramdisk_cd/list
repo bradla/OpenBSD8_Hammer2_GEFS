@@ -1,4 +1,4 @@
-#	$OpenBSD: list,v 1.6 2023/04/28 01:24:14 kevlo Exp $
+#	$OpenBSD: list,v 1.7 2026/10/27 01:38:20 kevlo Exp $
 
 SRCDIRS distrib/special
 SRCDIRS sbin
@@ -81,6 +81,7 @@ COPY	${DESTDIR}/etc/firmware/bnx-rv2p	etc/firmware/bnx-rv2p
 COPY	${DESTDIR}/etc/firmware/bnx-xi-rv2p	etc/firmware/bnx-xi-rv2p
 COPY	${DESTDIR}/etc/firmware/bnx-xi90-rv2p	etc/firmware/bnx-xi90-rv2p
 
+
 COPY	${DESTDIR}/etc/firmware/ral-rt2561	etc/firmware/ral-rt2561
 COPY	${DESTDIR}/etc/firmware/ral-rt2561s	etc/firmware/ral-rt2561s
 COPY	${DESTDIR}/etc/firmware/ral-rt2661	etc/firmware/ral-rt2661
@@ -147,3 +148,7 @@ LINK   instbin                         sbin/hammer2
 # hammer2(8) additionally needs libdmsg (cluster/service commands) and pthreads.
 LIBS   -lstubs -lutil -lm -ldmsg -ltls -lssl -lcrypto -levent -lpthread -lc -lz
 LINK   instbin                         sbin/fsck_hammer2
+
+# GEFS install-target tools
+LINK	instbin					sbin/newfs_gefs
+LINK	instbin					sbin/mount_gefs

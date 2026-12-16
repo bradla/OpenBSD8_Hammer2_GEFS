@@ -1,0 +1,47 @@
+.\"	$OpenBSD$
+.\"
+.\" Public domain.
+.Dd $Mdocdate: December 14 2026 $
+.Dt MOUNT_GEFS 8
+.Os
+.Sh NAME
+.Nm mount_gefs
+.Nd mount a GEFS file system
+.Sh SYNOPSIS
+.Nm mount_gefs
+.Op Fl o Ar options
+.Ar special node
+.Op Ar snapshot
+.Sh DESCRIPTION
+The
+.Nm
+command attaches the GEFS file system residing on the block device
+.Ar special
+to the file system tree at the point
+.Ar node .
+If
+.Ar snapshot
+is given, the snapshot or fork of that name is mounted.
+The default is
+.Dq main .
+.Pp
+This command is normally executed by
+.Xr mount 8 .
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl o Ar options
+Options are specified with a
+.Fl o
+flag followed by a comma separated string of options.
+See the
+.Xr mount 8
+man page for possible options and their meanings.
+.El
+.Sh SEE ALSO
+.Xr mount 2 ,
+.Xr fstab 5 ,
+.Xr gefs 8 ,
+.Xr mount 8 ,
+.Xr newfs_gefs 8 ,
+.Xr umount 8

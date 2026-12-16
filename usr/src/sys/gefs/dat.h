@@ -88,8 +88,8 @@ enum {
 
 enum {
 	/*
-	 * dent: pqid[8] qid[8] -- a directory entry key.
-	 * ptr:  off[8] hash[8] gen[8] -- a key for an Dir block.
+	 * dent: pqid[8] qid[8] a directory entry key.
+	 * ptr:  off[8] hash[8] gen[8] a key for an Dir block.
 	 * dir:  serialized Xdir
 	 */
 
@@ -107,6 +107,9 @@ enum {
 	Kconf,	/* name[] => value[] */
 
 	Khref,	/* qid[8] => refs[8] 			hardlink refs */
+	Kino, /* add hardlink stuff */
+
+	Korph,	/* qid[8] => 1[1]	deleted, but its data is not freed yet */
 };
 
 enum {
@@ -372,7 +375,6 @@ enum {
 	DFmnt,
 	DFtree,
 	DFclose,
-	DFdlist,
 };
 
 struct Qid {
@@ -446,6 +448,7 @@ struct Bucket {
 
 struct Amsg {
 	int	op;
+	int	*done;	/* AOsync: result goes here, and wakeup */
 	int	fd;
 	union {
 		/* AOsync, AOhalt: no data */
@@ -467,6 +470,7 @@ struct Amsg {
 			vlong	qpath;
 			vlong	off;
 			vlong	end;
+			char	orphan;	/* then delete its Korph record */
 		};
 	};
 };
@@ -543,6 +547,9 @@ struct Trace {
  * Shadows the superblock contents.
  */
 struct Gefs {
+	Gefs	*next;
+	int	ref;
+
 	int	blksz;
 	int	bufspc;
 	Tree	snap;
@@ -558,7 +565,14 @@ struct Gefs {
 	 * call completes.
 	 */
 	Dlist	snapdl;		/* on disk */
-	Dlist	dropdl;		/* in mem */
+	/*
+	 * What snapdl was at the last sync. The superblock has it, so
+	 * the blocks that make up the list have to stay as they are.
+	 * Those listed in it can be used again when there has been a
+	 * moment without readers (waitok).
+	 */
+	Dlist	waitdl;		/* protected by synclk */
+	int	waitok;
 	int	narena;
 	vlong	flag;
 	vlong	nextqid;	/* protected by mutlk */
@@ -674,15 +688,23 @@ struct Xdir {
 struct Dent {
 	struct rwlock lk;
 	Key	k;
+	Key mk;
 	Xdir	d;
 	Dent	*next;
 	char	truncrz;
 	vlong	up;
 	Along	ref;
-	char	gone;
+	vlong	nlink;		/* from Khref; 1 when not linked */
+	char	used;		/* had a vnode: d may be newer than what was read */
+	char	gone;		/* deleted; nlink is 0 */
+	char	orphan;		/* gone, and has a Korph record */
 	char	trunc;
 	/* XXX: sucks, should really be on the fd */
 	Scan	*scan;	/* in progres scan */
+	char	mkbuf[9];	/* Kino key: 1 type byte + 8-byte qid */
+	struct lockf_state *lockf;	/* byte-range locks (fcntl/flock) */
+	struct rwlock	vlk;	/* protects vp */
+	struct vnode	*vp;	/* this file's vnode, or NULL (one per file) */
 
 	union {
 		char	buf[Maxent];
@@ -702,12 +724,20 @@ struct Cron {
 struct Mount {
 	Limbo	lhd;
 	struct rwlock lk;
+	Gefs	*fs;
 	Mount	*next;
 	Along	ref;
 	vlong	gen;
 	char	name[64];
 	Aptr	root;	/* Tree*, EBR protected */
 	int	flag;
+	vlong	nclear;	/* blocks cleared since gefs_pushdel() */
+	Along	nforget;	/* Dents freed that were in use, same */
+	Along	nremove;	/* files deleted or renamed, see gefs_lookup() */
+	Along	nname;		/* names that changed, see gefs_namechg() */
+	int	orphdone;	/* gefs_orphans() was here */
+	int	hasroot;	/* rootqid is valid */
+	uvlong	rootqid;	/* file number of the root directory */
 
 	/* open directory entries */
 	struct rwlock	dtablk;

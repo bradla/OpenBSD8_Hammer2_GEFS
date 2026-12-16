@@ -42,7 +42,7 @@ SRCS+=	close.c closeall.c cons.c cread.c dev.c disklabel.c dkcksum.c fchmod.c \
 SRCS+=	elf32.c elf64.c loadfile.c arc4.c
 SRCS+=	ufs.c
 .if empty(COPTS:M-DFDBOOT)
-SRCS+=	ufs2.c hammer2.c
+SRCS+=	ufs2.c hammer2.c gefs.c
 .endif
 .if ${SOFTRAID:L} == "yes"
 SRCS+=	aes_xts.c bcrypt_pbkdf.c blowfish.c explicit_bzero.c hmac_sha1.c \

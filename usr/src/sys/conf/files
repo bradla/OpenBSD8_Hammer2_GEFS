@@ -863,6 +863,19 @@ file hammer2/hammer2_vnops.c           hammer2
 file hammer2/hammer2_xops.c            hammer2
 file hammer2/hammer2_msgops.c          hammer2
 file hammer2/xxhash/xxhash.c           hammer2
+file gefs/avl.c				gefs
+file gefs/blk.c				gefs
+file gefs/dump.c			gefs
+file gefs/error.c			gefs
+file gefs/hash.c			gefs
+file gefs/ioctl.c			gefs
+file gefs/load.c			gefs
+file gefs/pack.c			gefs
+file gefs/snap.c			gefs
+file gefs/tree.c			gefs
+file gefs/util.c			gefs
+file gefs/vnops.c			gefs
+file gefs/sweep.c			gefs
 file net/art.c
 file net/bpf.c				bpfilter		needs-count
 file net/bpf_filter.c			bpfilter

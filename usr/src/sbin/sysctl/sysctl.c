@@ -2611,7 +2611,7 @@ sysctl_sensors(char *string, char **bufpp, int mib[], int flags, int *typep)
 		return (-1);
 	}
 	if (*bufpp == NULL) {
-		/* only device name was provided -- let's print all sensors
+		/* only device name was provided let's print all sensors
 		 * that are attached to the specified device
 		 */
 		print_sensordev(string, mib, 3, &snsrdev);

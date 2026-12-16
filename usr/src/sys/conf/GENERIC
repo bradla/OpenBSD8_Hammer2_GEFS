@@ -40,6 +40,7 @@ option		UDF		# UDF (DVD) file system
 option		MSDOSFS		# MS-DOS file system
 option		FIFO		# FIFOs; RECOMMENDED
 #option		TMPFS		# efficient memory file system
+option		GEFS		# good enough file system
 option		FUSE		# FUSE
 option          HAMMER2         # HAMMER2 file system
 

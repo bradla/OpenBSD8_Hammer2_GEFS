@@ -13,6 +13,7 @@ option		SCSITERSE
 option		FFS
 option		FFS2
 option          HAMMER2         # HAMMER2 install target
+option		GEFS		# GEFS install target
 option		EXT2FS
 option		NFSCLIENT
 option		CD9660
@@ -27,7 +28,7 @@ option		FONT_SPLEEN12x24
 option		FONT_SPLEEN16x32
 
 option		RAMDISK_HOOKS
-option		MINIROOTSIZE=9200	# HAMMER2: room for hammer2 tools
+option		MINIROOTSIZE=11960	# room for hammer2 and gefs tools
 
 config		bsd root on rd0a swap on rd0b and wd0b and sd0b
 

@@ -534,8 +534,9 @@ main(int argc, char **argv)
 	if(narena >= nitems(arenas))
 		narena = 32;
 
-	off = 2*Blksz;
-	asz = sz/narena;
+	/* the arenas start after the boot area (see Bootrsv) */
+	off = 2*Blksz + Bootrsv;
+	asz = (sz - Bootrsv)/narena;
 	asz = asz - (asz % Blksz) - 2*Blksz;
 
 	memset(&fs, 0, sizeof(fs));

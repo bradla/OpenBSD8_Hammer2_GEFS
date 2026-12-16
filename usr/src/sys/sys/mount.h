@@ -199,6 +199,15 @@ struct msdosfs_args {
 #define	MSDOSFSMNT_NOWIN95	0x04	/* Completely ignore Win95 entries */
 
 /*
+ * Arguments to mount GEFS filesystems
+ */
+struct gefs_args {
+	char	*fspec;			/* block special device to mount */
+	char	*aname;			/* attach name */
+	struct	export_args export_info;/* network export information */
+};
+
+/*
  * Arguments to mount ntfs filesystems
  */
 struct ntfs_args {
@@ -284,6 +293,7 @@ union mount_info {
 	struct ntfs_args ntfs_args;
 	struct tmpfs_args tmpfs_args;
 	struct hammer2_args hammer2_args;
+	struct gefs_args gefs_args;
 	char __align[160];	/* 64-bit alignment and room to grow */
 };
 
@@ -328,6 +338,7 @@ struct statfs {
 #define	MOUNT_NFS	"nfs"		/* Network Filesystem */
 #define	MOUNT_MFS	"mfs"		/* Memory Filesystem */
 #define	MOUNT_MSDOS	"msdos"		/* MSDOS Filesystem */
+#define MOUNT_GEFS	"gefs"		/* GEFS Filesystem */
 #define	MOUNT_AFS	"afs"		/* Andrew Filesystem */
 #define	MOUNT_CD9660	"cd9660"	/* ISO9660 (aka CDROM) Filesystem */
 #define	MOUNT_EXT2FS	"ext2fs"	/* Second Extended Filesystem */
@@ -560,6 +571,7 @@ struct vfsops {
 extern	const struct vfsops ffs_vfsops;
 extern	const struct vfsops mfs_vfsops;
 extern	const struct vfsops msdosfs_vfsops;
+extern	const struct vfsops gefs_vfsops;
 extern	const struct vfsops nfs_vfsops;
 extern	const struct vfsops cd9660_vfsops;
 extern	const struct vfsops ext2fs_vfsops;

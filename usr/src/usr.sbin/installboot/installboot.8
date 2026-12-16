@@ -71,6 +71,19 @@ If not specified, the default for this architecture will be used.
 Specify the file to use for the secondary bootstrap.
 If not specified, the default for this architecture will be used.
 .El
+.Pp
+On amd64 BIOS (MBR) disks whose
+.Ar root
+is a gefs filesystem, the secondary bootstrap is not copied to
+.Pa /boot .
+It is written to the boot area that
+.Xr newfs_gefs 8
+leaves between the superblock and the first arena, and the primary
+bootstrap is set up to load it from there.
+Run
+.Nm
+again after replacing the secondary bootstrap.
+A gefs filesystem made without a boot area is refused.
 .Sh EXAMPLES
 In its most basic form, to install bootstrap on
 .Ar disk

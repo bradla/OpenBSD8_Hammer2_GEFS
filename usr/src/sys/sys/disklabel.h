@@ -276,6 +276,7 @@ static const char * const dktypenames[] = {
 #define FS_NTFS		20		/* Windows/NT file system */
 #define FS_UDF		21		/* UDF (DVD) filesystem */
 #define FS_HAMMER2     22              /* DragonFly HAMMER2 */
+#define FS_GEFS		23		/* good enough file system */
 
 #ifdef DKTYPENAMES
 static const char * const fstypenames[] = {
@@ -302,6 +303,7 @@ static const char * const fstypenames[] = {
 	"NTFS",
 	"UDF",
         "HAMMER2",
+	"GEFS",
 	NULL
 };
 
@@ -329,6 +331,8 @@ static char *fstypesnames[] = {
 	"",		/* 19 */
 	"ntfs",		/* 20 */
 	"udf",		/* 21 */
+	"",		/* 22 */
+	"gefs",		/* 23 */
 	NULL
 };
 

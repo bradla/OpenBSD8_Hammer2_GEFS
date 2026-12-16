@@ -25,8 +25,8 @@ static void
 dumpkey(Key *k)
 {
 	/*
-	 * dent: pqid[8] qid[8] -- a directory entry key.
-	 * ptr:  off[8] hash[8] -- a key for an Dir block.
+	 * dent: pqid[8] qid[8] a directory entry key.
+	 * ptr:  off[8] hash[8] a key for an Dir block.
 	 * dir:  fixed statbuf header, user ids
 	 */
 	if(k->nk == 0){
@@ -274,7 +274,7 @@ gefs_dump_qid(Qid q)
 }
 
 void
-gefs_rshowblk(Blk *b, int indent, int recurse)
+gefs_rshowblk(Gefs *fs, Blk *b, int indent, int recurse)
 {
 	int i, err;
 	Bptr bp;
@@ -308,10 +308,10 @@ gefs_rshowblk(Blk *b, int indent, int recurse)
 				gefs_dump_kvp(&kv, 1);
 				printf("\n");
 				bp = unpackbp(kv.v.v, kv.v.nv);
-				c = gefs_getblk(bp, 0, &err);
+				c = gefs_getblk(fs, bp, 0, &err);
 				if(recurse)
-					gefs_rshowblk(c, indent + 1, 1);
-				gefs_dropblk(c);
+					gefs_rshowblk(fs, c, indent + 1, 1);
+				gefs_dropblk(fs, c);
 			}else{
 				printf("%.*s[%03d]|", 4*indent, spc, i);
 				gefs_dump_kvp(&kv, 0);
@@ -342,21 +342,21 @@ gefs_rshowblk(Blk *b, int indent, int recurse)
 }
 
 void
-gefs_dump_blk(Blk *b, char *m, int recurse)
+gefs_dump_blk(Gefs *fs, Blk *b, char *m, int recurse)
 {
 	printf("=== %s\n", m);
-	gefs_rshowblk(b, 0, recurse);
+	gefs_rshowblk(fs, b, 0, recurse);
 }
 
 void
-gefs_dump_bp(Bptr bp, int recurse)
+gefs_dump_bp(Gefs *fs, Bptr bp, int recurse)
 {
 	int err;
 	Blk *b;
 
-	b = gefs_getblk(bp, GBnochk, &err);
-	gefs_rshowblk(b, 0, recurse);
-	gefs_dropblk(b);
+	b = gefs_getblk(fs, bp, GBnochk, &err);
+	gefs_rshowblk(fs, b, 0, recurse);
+	gefs_dropblk(fs, b);
 }
 
 void

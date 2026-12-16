@@ -82,6 +82,18 @@ unpackdkey(char *p, int sz, vlong *up)
 }
 
 char*
+packino(char *p, int sz, vlong qid)
+{
+	char *ep;
+
+	ep = p+sz;
+	PACK8(p, Kino);	p += 1;
+	PACK64(p, qid);	p += 8;
+	assert(p <= ep);
+	return p;
+}
+
+char*
 packsuper(char *p, int sz, vlong up)
 {
 	char *ep;
@@ -116,6 +128,40 @@ packdval(char *p, int sz, Xdir *d)
 	}
 	assert(p <= e);
 	return p;
+}
+
+/*
+ * Decode just the value half of a dir entry (the packdval layout).
+ * Kent values and Kino values share this layout; only Kent keys
+ * carry a name, so callers that may see a Kino use this, not kv2dir.
+ * d->name is left untouched.
+ */
+void
+unpackdval(char *v, int nv, Xdir *d)
+{
+	char *ev;
+
+	ev = v + nv;
+	d->flag 	= UNPACK64(v);	v += 8;
+	d->qid.path	= UNPACK64(v);	v += 8;
+	d->qid.vers	= UNPACK32(v);	v += 4;
+	d->qid.type	= UNPACK8(v);	v += 1;
+	d->mode		= UNPACK32(v);	v += 4;
+	d->atime	= UNPACK64(v);	v += 8;
+	d->mtime	= UNPACK64(v);	v += 8;
+	d->length	= UNPACK64(v);	v += 8;
+	d->uid		= UNPACK32(v);	v += 4;
+	d->gid		= UNPACK32(v);	v += 4;
+	d->muid		= UNPACK32(v);	v += 4;
+	if (d->flag & GEFS_FDEVNOD) {
+		d->devt = UNPACK32(v);	v += 4;
+		d->rdev = UNPACK32(v);	v += 4;
+	}else{
+		d->devt = 0;
+		d->rdev = 0;
+	}
+	if(v != ev)
+		panic("broken dir value");
 }
 
 void
@@ -162,17 +208,17 @@ dir2statbuf(Xdir *d, struct vattr *va)
 	va->va_rdev = 0;
 	if (d->flag & GEFS_FSYMLINK){
 		va->va_type = VLNK;
-		va->va_mode = S_IFLNK | (d->mode & 0777);
+		va->va_mode = S_IFLNK | (d->mode & ALLPERMS);
 	}else if (d->flag & GEFS_FDEVNOD) {
 		va->va_type = gefs_d2v(d->devt);
 		va->va_rdev = d->rdev;
-		va->va_mode = gefs_d2m(d->devt) | (d->mode & 0777);
+		va->va_mode = gefs_d2m(d->devt) | (d->mode & ALLPERMS);
 	}else if (d->qid.type & GEFS_QTDIR){
 		va->va_type = VDIR;
-		va->va_mode = S_IFDIR | (d->mode & 0777);
+		va->va_mode = S_IFDIR | (d->mode & ALLPERMS);
 	}else{
 		va->va_type = VREG;
-		va->va_mode = (d->mode & 0777);
+		va->va_mode = (d->mode & ALLPERMS);
 	}
 	va->va_uid = d->uid;
 	va->va_gid = d->gid;
@@ -507,7 +553,7 @@ gefs_unpacksb(Gefs *fi, char *p0, int sz)
 	fi->nextqid = UNPACK64(p);		p += 8;
 	fi->nextgen = UNPACK64(p);		p += 8;
 	qgen = UNPACK64(p);			p += 8;
-	fs->qgen = qgen;
+	fi->qgen = qgen;
 
 	fi->arenabp = emalloc(fi->narena * sizeof(Bptr), 0);
 	for(i = 0; i < fi->narena; i++){

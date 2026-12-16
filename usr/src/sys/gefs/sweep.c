@@ -561,22 +561,11 @@ Syncout:
 			break;
 		}
 Next:
-// delayed responses; do we have any?
-//		if(am->m != NULL){
-//			switch(am->m->type){
-//			case Twstat:
-//				r.type = Rwstat;
-//				break;
-//			case Twrite:
-//				r.type = Rwrite;
-//				r.count = am->m->count;
-//				break;
-//			default:
-//				abort();
-//			}
-//			respond(am->m, &r);
-//		}
-//		assert(estacksz() == 0);
+		if(am->rz != NULL){
+			rw_enter(&fs->mutlk, RW_WRITE);
+			wakeup(am->rz);
+			rw_exit(&fs->mutlk);
+		}
 		gefs_freeamsg(am);
 	}
 }

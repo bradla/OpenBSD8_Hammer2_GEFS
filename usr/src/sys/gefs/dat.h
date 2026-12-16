@@ -11,7 +11,6 @@ typedef struct Cron	Cron;
 typedef struct Dent	Dent;
 typedef struct Dlist	Dlist;
 typedef struct Errctx	Errctx;
-typedef struct Fmsg	Fmsg;
 typedef struct Gefs	Gefs;
 typedef struct Key	Key;
 typedef struct Kvp	Kvp;
@@ -455,7 +454,7 @@ struct Amsg {
 			char	new[128];
 			int	flag;
 			char	delete;
-			Fmsg	*m;
+			void	*rz;
 		};
 		struct { /* AOsetcfg AOclrcfg */
 			char	snap[128];
@@ -585,6 +584,8 @@ struct Gefs {
 	struct rwlock	quitlk;
 	short		quitrz;
 
+	short		ioctlrz;
+
 	struct rwlock	mountlk;
 	Aptr	mounts;	/* Mount* */
 	Mount	*snapmnt;
@@ -607,6 +608,7 @@ struct Gefs {
 	Along	rdonly;
 	int	noauth;
 	int	usereserve;
+	int	debug;
 
 	/* slow block io */
 	struct rwlock	blklk[32];

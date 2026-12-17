@@ -115,6 +115,32 @@ crash)
 	t treecheck || fail "copy of the live disk"
 	t rmdir || fail "copy of the live disk is not usable"
 	;;
+small)
+	# small writes that wait in memory: in a snapshot, which needs no
+	# sync, on the disk after a sync, and after an unmount
+	[ -n "$DEV" ] && { echo "needs a vnd, skipped"; exit 0; }
+	setup 512
+	t small || exit 1
+	if [ $FS = gefs ]; then
+		(cd $MNT && gefs snap main before) || fail "snap"
+		for f in $MNT/t_small/f1?.*; do echo newer >>$f; done
+		doumount; domount before
+		t smallcheck || fail "the snapshot"
+		doumount; domount
+		(cd $MNT && gefs delsnap before) || fail "delsnap"
+		rm -rf $MNT/t_small
+		t small || exit 1
+	fi
+	sync; sleep 1; sync; sleep 1
+	cp $IMG $IMG.copy || fail "copy"
+	doumount; domount
+	t smallcheck || fail "after remount"
+	check
+	attach $IMG.copy
+	[ $FS = ffs ] && fsck -y /dev/r$dev >/dev/null
+	domount
+	t smallcheck || fail "copy of the live disk"
+	;;
 orphan)
 	# Deleted, but still open when the power fails: the space must
 	# come back when the disk is mounted the next time.
@@ -197,7 +223,8 @@ damaged)
 			open(D, "+<", $ARGV[0]) || die; binmode(D); $n = 0;
 			for ($o = 0; sysseek(D, $o, 0), sysread(D, $b, 16384) == 16384;
 			    $o += 16384) {
-				next if substr($b, 0, 100) !~ /marked line\n.*marked line\n/s;
+				# all of it: a log block may have some old memory
+				next if $b =~ /\0/ || $b !~ /marked line\n.*marked line\n/s;
 				substr($b, 9000, 1) ^= "\x10"; $n++;
 				sysseek(D, $o, 0); syswrite(D, $b) == 16384 || die;
 				last;

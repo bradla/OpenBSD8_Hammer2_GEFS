@@ -1,3 +1,6 @@
+#include <sys/queue.h>
+#include <sys/tree.h>
+
 typedef struct Amsg	Amsg;
 typedef struct Arange	Arange;
 typedef struct Arena	Arena;
@@ -9,6 +12,8 @@ typedef struct Chan	Chan;
 typedef struct Conn	Conn;
 typedef struct Cron	Cron;
 typedef struct Dent	Dent;
+typedef struct Dmap	Dmap;
+typedef struct Wblk	Wblk;
 typedef struct Dlist	Dlist;
 typedef struct Errctx	Errctx;
 typedef struct Gefs	Gefs;
@@ -39,6 +44,10 @@ enum {
 	Nrefbuf	= 1024,			/* number of ref incs before syncing */
 	Nfidtab	= 1024,			/* number of fit hash entries */
 	Nflushtab = 1024,		/* flush table size */
+	Nmapmax	= 128,			/* most blocks a Dent remembers */
+	Nmapfill = 64,			/* most to look up at once */
+	Nwbmax	= 256,			/* most blocks that wait for a sync */
+	Nwbatch	= 32,			/* put into the tree at once */
 	Ndtab	= 1024,			/* number of dir tab entries */
 	Max9p	= 32*KiB,		/* biggest message size we're willing to negotiate */
 	Nsec	= 1000LL*1000*1000,	/* nanoseconds to the second */
@@ -611,6 +620,11 @@ struct Gefs {
 
 	struct rwlock	mutlk;
 
+	/* files that are newer than the tree; protected by mutlk */
+	TAILQ_HEAD(, Dent) wbq;
+	int	nwb;		/* blocks of all of them */
+	Along	nfreed;		/* blocks freed since the last sync */
+
 	Along	epoch;	/* reader count << 2 | generation */
 	Aptr	limbo[3]; /* Limbo* */
 	Along	nlimbo;
@@ -685,6 +699,21 @@ struct Xdir {
 	dev_t	rdev;	/* device (if flag set) */
 };
 
+/* a block that is not in the tree yet, see gefs_wbwrite() */
+struct Wblk {
+	RBT_ENTRY(Wblk)	ent;
+	vlong	off;
+	Blk	*b;
+};
+RBT_HEAD(Wbtree, Wblk);
+RBT_PROTOTYPE(Wbtree, Wblk, ent, gefs_wbcmp);
+
+/* where a block of a file is, see gefs_findblk() */
+struct Dmap {
+	vlong	off;	/* -1: not used */
+	Bptr	bp;
+};
+
 struct Dent {
 	struct rwlock lk;
 	Key	k;
@@ -705,6 +734,17 @@ struct Dent {
 	struct lockf_state *lockf;	/* byte-range locks (fcntl/flock) */
 	struct rwlock	vlk;	/* protects vp */
 	struct vnode	*vp;	/* this file's vnode, or NULL (one per file) */
+	struct mutex	maplk;	/* protects the next three */
+	Dmap	*map;		/* some of the blocks of the file */
+	int	nmap;
+	vlong	mapnext;	/* a search for this one: reading in order */
+
+	/* what is newer than the tree, see gefs_wbwrite() */
+	struct Wbtree	wblk;	/* blocks; protected by lk */
+	char	wstat;		/* size, mode, mtime; protected by lk */
+	char	wqueued;	/* on fs->wbq, which holds a reference */
+	Mount	*wmnt;
+	TAILQ_ENTRY(Dent) wbent;
 
 	union {
 		char	buf[Maxent];

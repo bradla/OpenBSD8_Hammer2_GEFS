@@ -63,6 +63,12 @@ gefs_syncfs(Gefs *fs)
 	int i, err;
 
 	/* get most of it out of the way without stopping writers */
+	rw_enter(&fs->mutlk, RW_WRITE);
+	gefs_wbflushall(fs, 0);
+	rw_exit(&fs->mutlk);
+	/* what that replaced is free now; it takes three of these */
+	for(i = 0; i < 3; i++)
+		gefs_epochclean(fs);
 	vflushbuf(fs->dev, 0);
 
 	sb0 = sb1 = NULL;
@@ -81,6 +87,11 @@ gefs_syncfs(Gefs *fs)
 		err = EROFS;
 		goto Error;
 	}
+	/* from here on, the tree has everything that was written */
+	if((err = gefs_wbflushall(fs, 0)) != 0)
+		goto Error;
+	/* what is freed from now on may be too late for this one */
+	atomic_swap_uint(&fs->nfreed, 0);
 	tracem("packb");
 	for(mnt = agetp(&fs->mounts); mnt != NULL; mnt = mnt->next){
 		r = agetp(&mnt->root);
@@ -237,7 +248,12 @@ gefs_dosync(Gefs *fs)
 
 	if(atomic_load_int(&fs->rdonly))
 		return EROFS;
-	dirty = fs->snap.dirty;
+	/*
+	 * Blocks that were freed after the last sync are in use on the disk
+	 * until there is another one.
+	 */
+	dirty = fs->snap.dirty || !TAILQ_EMPTY(&fs->wbq) ||
+	    atomic_load_int(&fs->nfreed) != 0;
 	for(mnt = agetp(&fs->mounts); mnt != NULL; mnt = mnt->next){
 		t = agetp(&mnt->root);
 		dirty |= t->dirty;
@@ -253,7 +269,7 @@ gefs_dosync(Gefs *fs)
 		oldhd[i] = Zb;
 		rw_enter(&a->lk, RW_WRITE);
 		/*
-		 * arbitrary heuristic try compressing
+		 * arbitrary heuristic -- try compressing
 		 * when the log doubles in size, but not
 		 * every time when it is tiny.
 		 */
@@ -654,6 +670,7 @@ gefs_sweep(void *p_)
 	vlong off;
 	Gefs *fs;
 	Amsg *am;
+	Dent *de;
 
 	err = 0;
 	fs = p_;
@@ -713,7 +730,9 @@ Recover:
 				goto Next;
 			}
 			rw_enter(&fs->mutlk, RW_WRITE);
-			t = gefs_snapfs(fs, am, &err);
+			t = NULL;
+			if((err = gefs_wbflushall(fs, 0)) == 0)
+				t = gefs_snapfs(fs, am, &err);
 			if (err != 0 && err != EEXIST) {
 				atomic_add_int_nv(&fs->rdonly, 1);
 				rw_exit(&fs->mutlk);
@@ -753,6 +772,18 @@ Recover:
 			tracem("bgclear");
 			gefs_nfreeb = gefs_nkillb = gefs_nleak = 0;	/* debug: at start */
 			fs->snap.dirty = 1;
+			if(am->orphan){
+				/* what is not in the tree yet need not get there */
+				rw_enter(&fs->mutlk, RW_WRITE);
+				de = gefs_finddent(am->mnt, am->qpath);
+				if(de != NULL){
+					rw_enter(&de->lk, RW_WRITE);
+					gefs_wbdrop(fs, de);
+					rw_exit(&de->lk);
+					gefs_clunkdent(am->mnt, de);
+				}
+				rw_exit(&fs->mutlk);
+			}
 			nm = 0;
 			for(off = am->off; off < am->end; off += Blksz){
 				mb[nm].op = Oclearb;

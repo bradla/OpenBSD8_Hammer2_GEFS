@@ -520,7 +520,7 @@ gefs_updateleaf(Gefs *fs, Tree *t, Path *up, Path *p)
 	 * spc is the amount of room we have
 	 * to copy data down from the parent; it's
 	 * necessarily a bit conservative, because
-	 * deletion messages don't take space but
+	 * deletion messages don't take space 
 	 * we don't know how what the types of all
 	 * messages are.
 	 */

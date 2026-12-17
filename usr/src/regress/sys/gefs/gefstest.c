@@ -1553,6 +1553,276 @@ waitall(int n)
 	}
 }
 
+/*
+ * gefs remembers where the blocks of an open file are. Use a file that has
+ * more than it remembers, with holes, and compare with a copy in memory.
+ */
+static void
+blockmap_one(void)
+{
+	static const int steps[] = { 1000, BLK, 5 * BLK };
+	size_t max = 300 * BLK, len = 0, off, n;
+	char *mem, *buf;
+	int fd[2], i, j, op, nops = count > 0 ? count : 4000;
+	ssize_t r;
+
+	if ((mem = calloc(1, max)) == NULL || (buf = malloc(max)) == NULL)
+		err(1, "malloc");
+	fd[0] = must(open("f", O_RDWR | O_CREAT | O_TRUNC, 0644), "open");
+	fd[1] = must(open("f", O_RDWR), "open");
+	for (i = 0; i < nops; i++) {
+		op = rnd(100);
+		off = rnd(max);
+		n = 1 + rnd(rnd(4) == 0 ? 20 * BLK : 2 * BLK);
+		if (rnd(3) == 0) {		/* whole blocks */
+			off -= off % BLK;
+			n += BLK - 1;
+			n -= n % BLK;
+		}
+		if (n > max - off)
+			n = max - off;
+		if (op < 35) {
+			pattern(buf, n, off, i);
+			xwrite(fd[i & 1], buf, n, off);
+			memcpy(mem + off, buf, n);
+			if (off + n > len)
+				len = off + n;
+		} else if (op < 40) {		/* cut or grow */
+			must(ftruncate(fd[i & 1], off), "ftruncate");
+			if (off < len)
+				memset(mem + off, 0, len - off);
+			len = off;
+		} else if (op < 41)
+			must(fsync(fd[0]), "fsync");
+		else if (op < 43) {		/* all of it, in order */
+			n = steps[rnd(3)];
+			for (off = 0; off < len; off += r) {
+				r = must(pread(fd[0], buf, n, off), "pread");
+				if (r == 0 || memcmp(buf, mem + off, r) != 0)
+					errx(1, "FAIL: op %d: wrong data in "
+					    "%zu bytes at %zu", i, n, off);
+			}
+		} else {
+			r = must(pread(fd[i & 1], buf, n, off), "pread");
+			j = off >= len ? 0 : n > len - off ? len - off : n;
+			if (r != j || memcmp(buf, mem + off, r) != 0)
+				errx(1, "FAIL: op %d: %zu bytes at %zu: got "
+				    "%zd, expected %d, or wrong data", i, n,
+				    off, r, j);
+		}
+	}
+	close(fd[0]);
+	close(fd[1]);
+	free(mem);
+	free(buf);
+}
+
+/*
+ * Processes read a file while others replace its blocks, cut it and grow it.
+ * Each block is full of its own number, or zero; what was freed is used for
+ * another file at once, so an old place has something else in it.
+ */
+static void
+blockmap_many(void)
+{
+	static uint64_t buf[8 * BLK / 8];
+	int nb = 200, nw = 2, nr = 4, p, i, j, k, b, n, st, fd, bad = 0;
+	pid_t w[3], rd[4];
+	ssize_t r;
+
+	for (p = 0; p < nw + nr; p++) {
+		pid_t pid = must(fork(), "fork");
+
+		if (pid != 0) {
+			if (p < nw)
+				w[p] = pid;
+			else
+				rd[p - nw] = pid;
+			continue;
+		}
+		srnd(seed * 100 + p);
+		fd = must(open(p == 1 ? "other" : "g", O_RDWR | O_CREAT, 0644),
+		    "open");
+		for (i = 0; p >= nw || i < 6000; i++) {
+			b = rnd(nb);
+			n = 1 + rnd(8);
+			if (p < nw) {
+				for (j = 0; j < n; j++)
+					for (k = 0; k < BLK / 8; k++)
+						buf[j * BLK / 8 + k] = p == 1 ?
+						    ~0ULL : (uint64_t)b + j + 1;
+				xwrite(fd, buf, n * BLK, (off_t)b * BLK);
+				if (i % 100 == 0)
+					must(ftruncate(fd, (off_t)rnd(nb) *
+					    BLK), "ftruncate");
+				continue;
+			}
+			r = must(pread(fd, buf, n * BLK, (off_t)b * BLK),
+			    "pread");
+			for (j = 0; j < r / 8; j++)
+				if (buf[j] != 0 && buf[j] !=
+				    (uint64_t)b + j / (BLK / 8) + 1)
+					errx(1, "FAIL: block %d has %llx",
+					    b + j / (BLK / 8),
+					    (unsigned long long)buf[j]);
+		}
+		_exit(0);
+	}
+	for (p = 0; p < nw; p++) {
+		must(waitpid(w[p], &st, 0), "waitpid");
+		bad += st != 0;
+	}
+	for (p = 0; p < nr; p++) {
+		kill(rd[p], SIGKILL);
+		must(waitpid(rd[p], &st, 0), "waitpid");
+		bad += !WIFSIGNALED(st);
+	}
+	ok(bad == 0, "%d processes saw wrong data", bad);
+}
+
+static void
+t_blockmap(void)
+{
+	srnd(seed);
+	blockmap_one();
+	blockmap_many();
+}
+
+/*
+ * Small writes may wait in memory for a while. Do many of them, to more files
+ * than may wait, mixed with what else can happen to a file. "smallcheck" works
+ * out what the files should be, so it can look at a copy of the disk.
+ */
+#define SMF	300		/* files */
+#define SMMAX	(5 * BLK)
+
+static void
+small(int real)
+{
+	static char *mem[SMF];
+	static size_t len[SMF];
+	static int alt[SMF], lnk[SMF], mode[SMF];
+	char buf[6000], got[SMMAX], a[32], b[32], l[32];
+	int i, j, k, f, fd, op, nops = count > 0 ? count : 12000;
+	size_t off, n;
+	struct stat sb;
+	ssize_t r;
+
+	srnd(seed);
+	for (f = 0; f < SMF; f++)
+		if ((mem[f] = calloc(1, SMMAX)) == NULL)
+			err(1, "malloc");
+	for (i = 0; i < nops; i++) {
+		f = rnd(4) == 0 ? rnd(8) : rnd(SMF);	/* some more often */
+		op = rnd(100);
+		off = rnd(2) ? len[f] : rnd(SMMAX);
+		n = 1 + rnd(rnd(8) == 0 ? sizeof(buf) : 200);
+		k = rnd(3);
+		if (n > SMMAX - off)
+			n = SMMAX - off;
+		snprintf(a, sizeof(a), "f%d.%d", f, alt[f]);
+		snprintf(b, sizeof(b), "f%d.%d", f, !alt[f]);
+		snprintf(l, sizeof(l), "l%d", f);
+		if (op < 4) {			/* delete, maybe while open */
+			fd = -1;
+			if (real && mode[f] != 0) {
+				if (k == 0)
+					fd = must(open(a, O_RDWR), a);
+				must(unlink(a), a);
+				if (lnk[f])
+					must(unlink(l), l);
+				if (fd != -1) {
+					xwrite(fd, "gone", 4, len[f] / 2);
+					r = must(pread(fd, got, 4, len[f] / 2),
+					    "pread");
+					if (r != 4 || memcmp(got, "gone", 4))
+						errx(1, "FAIL: deleted file");
+					close(fd);
+				}
+			}
+			memset(mem[f], 0, SMMAX);
+			len[f] = lnk[f] = mode[f] = 0;
+			continue;
+		}
+		if (real)
+			fd = must(open(a, O_RDWR | O_CREAT, 0600), a);
+		if (mode[f] == 0)
+			mode[f] = 0600;
+		if (op < 60) {
+			if (n == 0)
+				;
+			else {
+				pattern(buf, n, off, i);
+				memcpy(mem[f] + off, buf, n);
+				if (off + n > len[f])
+					len[f] = off + n;
+				if (real)
+					xwrite(fd, buf, n, off);
+			}
+		} else if (op < 66) {
+			if (real)
+				must(ftruncate(fd, off), "ftruncate");
+			if (off < len[f])
+				memset(mem[f] + off, 0, len[f] - off);
+			len[f] = off;
+		} else if (op < 72) {
+			if (real)
+				must(rename(a, b), a);
+			alt[f] = !alt[f];
+		} else if (op < 78) {
+			if (real)
+				must(lnk[f] ? unlink(l) : link(a, l), l);
+			lnk[f] = !lnk[f];
+		} else if (op < 82) {
+			mode[f] = 0600 + k * 011;
+			if (real)
+				must(fchmod(fd, mode[f]), "fchmod");
+		} else if (real) {
+			r = must(pread(fd, got, SMMAX, 0), "pread");
+			if ((size_t)r != len[f] || memcmp(got, mem[f], r) != 0)
+				errx(1, "FAIL: op %d: %s is wrong", i, a);
+		}
+		if (real) {
+			close(fd);
+			snprintf(a, sizeof(a), "f%d.%d", f, alt[f]);
+			must(stat(lnk[f] ? l : a, &sb), a);
+			if ((size_t)sb.st_size != len[f] ||
+			    (int)(sb.st_mode & 0777) != mode[f] ||
+			    (int)sb.st_nlink != 1 + lnk[f])
+				errx(1, "FAIL: op %d: %s: size %lld mode %o "
+				    "links %d, expected %zu %o %d", i, a,
+				    (long long)sb.st_size, sb.st_mode & 0777,
+				    (int)sb.st_nlink, len[f], mode[f],
+				    1 + lnk[f]);
+		}
+	}
+	if (real)
+		return;
+	for (f = j = 0; f < SMF; f++) {
+		snprintf(a, sizeof(a), "f%d.%d", f, alt[f]);
+		snprintf(b, sizeof(b), "f%d.%d", f, !alt[f]);
+		snprintf(l, sizeof(l), "l%d", f);
+		ok(!exists(b), "%s exists", b);
+		ok(exists(l) == lnk[f], "%s", l);
+		if (mode[f] == 0) {
+			ok(!exists(a), "%s exists", a);
+			continue;
+		}
+		fd = must(open(lnk[f] ? l : a, O_RDONLY), a);
+		r = must(read(fd, got, SMMAX), "read");
+		must(fstat(fd, &sb), "fstat");
+		ok((size_t)r == len[f] && (size_t)sb.st_size == len[f] &&
+		    memcmp(got, mem[f], r) == 0, "%s: contents", a);
+		ok((int)(sb.st_mode & 0777) == mode[f], "%s: mode", a);
+		close(fd);
+		j++;
+	}
+	ok(j > SMF / 2, "only %d files", j);
+}
+
+static void t_small(void)	{ small(1); }
+static void t_smallcheck(void)	{ small(0); }
+
 static void
 t_parallel(void)
 {
@@ -1697,7 +1967,8 @@ static const struct test {
 	{ "readdir2", t_readdir2 },	{ "truncate", t_truncate },
 	{ "staletail", t_staletail },	{ "sparse", t_sparse },
 	{ "unlinked", t_unlinked },	{ "openrace", t_openrace },
-	{ "append", t_append },
+	{ "append", t_append },		{ "blockmap", t_blockmap },
+	{ "small", t_small },		{ "smallcheck", t_smallcheck },
 	{ "mmap", t_mmap },		{ "exec", t_exec },
 	{ "attr", t_attr },		{ "fsx", t_fsx },
 	{ "chflags", t_chflags },
@@ -1761,8 +2032,10 @@ main(int argc, char *argv[])
 		usage();
 
 	snprintf(dir, sizeof(dir), "%s/t_%s", argv[1],
-	    t->fn == t_treecheck ? "tree" : t->name);
-	if (t->fn != t_treecheck && mkdir(dir, 0755) == -1)
+	    t->fn == t_treecheck ? "tree" :
+	    t->fn == t_smallcheck ? "small" : t->name);
+	if (t->fn != t_treecheck && t->fn != t_smallcheck &&
+	    mkdir(dir, 0755) == -1)
 		err(1, "FAIL: mkdir %s", dir);
 
 	setvbuf(stdout, NULL, _IOLBF, 0);

@@ -25,8 +25,8 @@ static void
 dumpkey(Key *k)
 {
 	/*
-	 * dent: pqid[8] qid[8] a directory entry key.
-	 * ptr:  off[8] hash[8] a key for an Dir block.
+	 * dent: pqid[8] qid[8] -- a directory entry key.
+	 * ptr:  off[8] hash[8] -- a key for an Dir block.
 	 * dir:  fixed statbuf header, user ids
 	 */
 	if(k->nk == 0){

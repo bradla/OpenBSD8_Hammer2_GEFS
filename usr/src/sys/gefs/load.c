@@ -240,6 +240,7 @@ gefs_mountfs(struct mount *mp, struct vnode *devvp, const char *fspec,
 	rw_init(&fs->synclk, IPL_NONE);
 	rw_init(&fs->mountlk, IPL_NONE);
 	rw_init(&fs->mutlk, IPL_NONE);
+	TAILQ_INIT(&fs->wbq);
 	rw_init(&fs->bfreelk, IPL_NONE);
 	rw_init(&fs->quitlk, IPL_NONE);
 
@@ -487,6 +488,7 @@ gefs_unmount(struct mount *mp, int mntflags, struct proc *p)
 	 * the device stays open with nobody left to close it.
 	 */
 	gefs_syncwait(fs);
+	gefs_wbabandon(fs, mnt);	/* nothing, unless that failed */
 	if(gefs_clunkmount(mnt)){
 
 		am = malloc(sizeof(Amsg), M_TEMP, M_WAITOK|M_ZERO);

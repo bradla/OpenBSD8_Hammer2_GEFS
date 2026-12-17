@@ -1267,6 +1267,7 @@ Again:
 		case DFbp:
 			f = (Bfree*)p;
 			gefs_blkdealloc(fs, f->bp.addr);
+			atomic_add_int_nv(&fs->nfreed, 1);
 			free(f, M_TEMP, sizeof(Bfree));
 			break;
 		case DFblk:
@@ -1275,6 +1276,7 @@ Again:
 			gefs_setflag(b, Bfreed, Bdirty|Blimbo);
 			gefs_dropblk(fs, b);
 			gefs_blkdealloc(fs, ba);
+			atomic_add_int_nv(&fs->nfreed, 1);
 			break;
 		default:
 			panic("limbo list");

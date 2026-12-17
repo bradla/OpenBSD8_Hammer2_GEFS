@@ -47,11 +47,84 @@ putheader(Gefs *fs, Blk *b)
 }
 
 /*
+ * The last sync may have left the second superblock and the second headers
+ * on their way to the disk: wait for that. They must be there before the
+ * first ones are written again. Caller holds synclk.
+ */
+static void
+gefs_tailwait(Gefs *fs)
+{
+	int i;
+
+	if(fs->tail == NULL)
+		return;
+	for(i = 0; i < fs->ntail; i++){
+		gefs_waitblk(fs->tail[i]);
+		putheader(fs, fs->tail[i]);
+	}
+	free(fs->tail, M_TEMP, (fs->narena + 1) * sizeof(Blk*));
+	fs->tail = NULL;
+	fs->ntail = 0;
+}
+
+static int
+copyheader(Gefs *fs, Bptr from, Bptr to)
+{
+	Blk *b, *c;
+	int err;
+
+	if((b = gefs_getblk(fs, from, GBnochk, &err)) == NULL)
+		return err;
+	if((c = gefs_getblk(fs, to, GBnochk, &err)) == NULL){
+		putheader(fs, b);
+		return err;
+	}
+	c->type = b->type;
+	memcpy(c->b->b_data, b->b->b_data, Blksz);
+	gefs_finalize(c);
+	gefs_syncblk(fs, c);
+	putheader(fs, b);
+	putheader(fs, c);
+	return 0;
+}
+
+/*
+ * If the system went down before all second copies were written, there is
+ * only one good one. Make the other, before the good one is written again.
+ */
+static int
+gefs_fixcopies(Gefs *fs)
+{
+	Arena *a;
+	int i, err;
+
+	for(i = 0; i < fs->narena; i++){
+		a = &fs->arenas[i];
+		if(!a->fixh1)
+			continue;
+		if((err = copyheader(fs, a->h0, a->h1)) != 0)
+			return err;
+		a->fixh1 = 0;
+	}
+	if(fs->fixsb1){
+		if((err = copyheader(fs, fs->sb0, fs->sb1)) != 0)
+			return err;
+		fs->fixsb1 = 0;
+	}
+	return 0;
+}
+
+/*
  * Write out a consistent state of the file system.
  *
  * The order on the disk is what makes this safe: first everything the
  * new superblock refers to, then the superblock, and only after that
  * may blocks that the old one referred to be used again.
+ *
+ * Within the first part the order doesn't matter. Until there is a new
+ * superblock, the old one counts, and has all it needs: the tree is never
+ * written in place, the log is read up to the old LogSync only, and the
+ * headers have their second copies.
  */
 int
 gefs_syncfs(Gefs *fs)
@@ -60,21 +133,30 @@ gefs_syncfs(Gefs *fs)
 	Blk **h0, **h1, *sb0, *sb1;
 	Arena *a;
 	Tree *r;
+	vlong gen;
+	uint req;
 	int i, err;
 
-	/* get most of it out of the way without stopping writers */
-	rw_enter(&fs->mutlk, RW_WRITE);
-	gefs_wbflushall(fs, 0);
-	rw_exit(&fs->mutlk);
-	/* what that replaced is free now; it takes three of these */
-	for(i = 0; i < 3; i++)
-		gefs_epochclean(fs);
-	vflushbuf(fs->dev, 0);
+	/*
+	 * If there is much, get most of it out of the way without stopping
+	 * writers. If not, that only makes us wait for blocks that are then
+	 * changed and written again.
+	 */
+	if(fs->nwb > Nwbatch || bcstats.numdirtypages > atop(4*MiB)){
+		rw_enter(&fs->mutlk, RW_WRITE);
+		gefs_wbflushall(fs, 0);
+		rw_exit(&fs->mutlk);
+		/* what that replaced is free now; it takes three of these */
+		for(i = 0; i < 3; i++)
+			gefs_epochclean(fs);
+		vflushbuf(fs->dev, 0);
+	}
 
 	sb0 = sb1 = NULL;
 	h0 = emalloc(fs->narena * sizeof(Blk*), 1);
 	h1 = emalloc(fs->narena * sizeof(Blk*), 1);
 	rw_enter(&fs->synclk, RW_WRITE);
+	gefs_tailwait(fs);
 	gefs_freewait(fs);
 	gefs_wrbarrier(fs);
 
@@ -87,6 +169,10 @@ gefs_syncfs(Gefs *fs)
 		err = EROFS;
 		goto Error;
 	}
+	if((err = gefs_fixcopies(fs)) != 0)
+		goto Error;
+	/* what those wrote who asked until now will be in it */
+	req = fs->syncreq;
 	/* from here on, the tree has everything that was written */
 	if((err = gefs_wbflushall(fs, 0)) != 0)
 		goto Error;
@@ -116,42 +202,67 @@ gefs_syncfs(Gefs *fs)
 	gefs_epochdrain(fs);
 	/* what is freed from now on may be too late for this one */
 	atomic_swap_uint(&fs->nfreed, 0);
+	gefs_dropstale(fs);
 
-	gefs_flushdev(fs);
-
+	/*
+	 * pass 1: the tree, and the logs and first headers of the arenas
+	 * where something happened. If we crash here, the second headers
+	 * are consistent with the old superblock, and we can use them.
+	 * Nothing has to wait for anything else, so start all of it.
+	 */
+	vflushbuf(fs->dev, 0);
+	gen = agetv(&fs->qgen);
 	for(i = 0; i < fs->narena; i++){
 		a = &fs->arenas[i];
 		rw_enter(&a->lk, RW_WRITE);
-		/*
-		 * because the log uses preallocated
-		 * blocks, we need to write the log
-		 * block out synchronously, or it may
-		 * get reused.
-		 */
-		if((err = gefs_logbarrier(fs, a, agetv(&fs->qgen))) != 0){
+		if(!a->logdirty){
+			a->needgen = gen;
 			rw_exit(&a->lk);
-			goto Error;
+			continue;
 		}
-		gefs_flushlog(fs, a);
-
 		/*
-		 * All of it is written anew. Don't check what is there: if
-		 * the power failed between the two, one does not fit.
+		 * Don't check what is in the headers: if the power failed
+		 * between the two, one does not fit.
 		 */
 		if((h0[i] = gefs_getblk(fs, a->h0, GBnochk, &err)) == NULL ||
-		    (h1[i] = gefs_getblk(fs, a->h1, GBnochk, &err)) == NULL){
+		    (h1[i] = gefs_getblk(fs, a->h1, GBnochk, &err)) == NULL ||
+		    (err = gefs_logbarrier(fs, a, gen)) != 0){
 			rw_exit(&a->lk);
-			goto Error;
+			putheader(fs, h0[i]);
+			putheader(fs, h1[i]);
+			h0[i] = h1[i] = NULL;
+			break;
 		}
+		a->logdirty = 0;
+		a->needgen = -1;
 		packarena(h0[i]->data, Blksz, a);
 		packarena(h1[i]->data, Blksz, a);
 		gefs_finalize(h0[i]);
 		gefs_finalize(h1[i]);
+		/* we write them, not gefs_flushdev() */
+		gefs_setflag(h0[i], 0, Bdirty);
+		gefs_setflag(h1[i], 0, Bdirty);
 		a->h0 = h0[i]->bp;
 		a->h1 = h1[i]->bp;
 		fs->arenabp[i] = h0[i]->bp;
-		rw_exit(&a->lk);
+
+		gefs_finalize(a->logtl);
+		gefs_startblk(fs, a->logtl);
+		gefs_startblk(fs, h0[i]);
 	}
+	/* a log block stays the same until it is written: keep the lock */
+	for(i = 0; i < fs->narena; i++){
+		if(h0[i] == NULL)
+			continue;
+		a = &fs->arenas[i];
+		gefs_waitblk(a->logtl);
+		rw_exit(&a->lk);
+		gefs_waitblk(h0[i]);
+	}
+	if(err != 0)
+		goto Error;
+	gefs_flushdev(fs);
+
 	if((sb0 = gefs_getblk(fs, fs->sb0, GBnochk, &err)) == NULL ||
 	    (sb1 = gefs_getblk(fs, fs->sb1, GBnochk, &err)) == NULL)
 		goto Error;
@@ -171,27 +282,37 @@ gefs_syncfs(Gefs *fs)
 	fs->snapdl.dirty = 0;
 	gefs_finalize(sb0);
 	gefs_finalize(sb1);
+	gefs_setflag(sb0, 0, Bdirty);
+	gefs_setflag(sb1, 0, Bdirty);
 	fs->snap.dirty = 0;
 	rw_exit(&fs->mutlk);
 
 	/*
-	 * pass 1: block headers; if we crash here, the footers are
-	 *  consistent with the old superblock, and we can use them.
-	 * pass 2: the superblock, and then its copy. From here on,
-	 *  the new state is the one that counts.
-	 * pass 3: block footers, for the next time around.
-	 *
-	 * Each write is complete before the next one starts.
+	 * pass 2: the superblock. From here on, the new state is the
+	 * one that counts.
 	 */
-	for(i = 0; i < fs->narena; i++)
-		gefs_syncblk(fs, h0[i]);
 	gefs_wrbarrier(fs);
 	gefs_syncblk(fs, sb0);
-	gefs_syncblk(fs, sb1);
-	gefs_wrbarrier(fs);
-	for(i = 0; i < fs->narena; i++)
-		gefs_syncblk(fs, h1[i]);
+	if((int)(req - fs->syncdone) > 0)
+		fs->syncdone = req;
+	wakeup(&fs->syncdone);
 
+	/*
+	 * pass 3: its copy, and the second headers, for the next time
+	 * around. Nobody has to wait for that now: gefs_tailwait().
+	 */
+	gefs_wrbarrier(fs);
+	fs->tail = emalloc((fs->narena + 1) * sizeof(Blk*), 1);
+	gefs_startblk(fs, sb1);
+	fs->tail[fs->ntail++] = sb1;
+	sb1 = NULL;
+	for(i = 0; i < fs->narena; i++){
+		if(h1[i] == NULL)
+			continue;
+		gefs_startblk(fs, h1[i]);
+		fs->tail[fs->ntail++] = h1[i];
+		h1[i] = NULL;
+	}
 	err = 0;
 	goto Out;
 
@@ -199,6 +320,7 @@ Error:
 	/* stay with the state on disk: it is complete */
 	atomic_add_int_nv(&fs->rdonly, 1);
 	rw_exit(&fs->mutlk);
+	wakeup(&fs->syncdone);
 Out:
 	for(i = 0; i < fs->narena; i++){
 		putheader(fs, h0[i]);
@@ -215,9 +337,10 @@ Out:
 /*
  * Free what the last sync left to be freed. If that has to wait for
  * readers, the next sync will do, unless the space is needed now.
+ * With tail, the disk has nothing left to do for us after that.
  */
 static void
-gefs_reuse(Gefs *fs)
+gefs_reuse(Gefs *fs, int tail)
 {
 	int i;
 
@@ -229,6 +352,8 @@ gefs_reuse(Gefs *fs)
 		gefs_epochclean(fs);
 	}
 	rw_enter(&fs->synclk, RW_WRITE);
+	if(tail)
+		gefs_tailwait(fs);
 	gefs_freewait(fs);
 	rw_exit(&fs->synclk);
 }
@@ -238,8 +363,8 @@ gefs_reuse(Gefs *fs)
  * rewrite allocation logs that have grown long, and give back the
  * blocks that became free. Must be called without any lock held.
  */
-int
-gefs_dosync(Gefs *fs)
+static int
+gefs_dosync1(Gefs *fs, int tail)
 {
 	Bptr bp, nb, *oldhd;
 	int i, err, dirty;
@@ -247,9 +372,11 @@ gefs_dosync(Gefs *fs)
 	Tree *t;
 	Arena *a;
 	Blk *b;
+	uint req;
 
 	if(atomic_load_int(&fs->rdonly))
 		return EROFS;
+	req = fs->syncreq;
 	/*
 	 * Blocks that were freed after the last sync are in use on the disk
 	 * until there is another one.
@@ -261,11 +388,21 @@ gefs_dosync(Gefs *fs)
 		dirty |= t->dirty;
 	}
 	if(!dirty){
-		gefs_reuse(fs);
+		/* this also waits for a sync that is under way */
+		gefs_reuse(fs, tail);
+		if(atomic_load_int(&fs->rdonly))
+			return EROFS;
+		if((int)(req - fs->syncdone) > 0)
+			fs->syncdone = req;
 		return 0;
 	}
 
 	oldhd = malloc(fs->narena*sizeof(Bptr), M_TEMP, M_WAITOK);
+	/*
+	 * No other sync may store the new logs before the old ones are on
+	 * the list of what to free.
+	 */
+	rw_enter(&fs->synclk, RW_WRITE);
 	for(i = 0; i < fs->narena; i++){
 		a = &fs->arenas[i];
 		oldhd[i] = Zb;
@@ -285,6 +422,7 @@ gefs_dosync(Gefs *fs)
 				rw_exit(&a->lk);
 				printf("gefs: log: error %d\n", err);
 				atomic_add_int_nv(&fs->rdonly, 1);
+				rw_exit(&fs->synclk);
 				goto Out;
 			}
 		}
@@ -303,15 +441,51 @@ gefs_dosync(Gefs *fs)
 		}
 	}
 	rw_exit(&fs->mutlk);
+	rw_exit(&fs->synclk);
 
 	if((err = gefs_syncfs(fs)) != 0){
 		printf("gefs: sync: error %d\n", err);
 		goto Out;
 	}
-	gefs_reuse(fs);
+	gefs_reuse(fs, tail);
 Out:
 	free(oldhd, M_TEMP, fs->narena*sizeof(Bptr));
 	return err;
+}
+
+int
+gefs_dosync(Gefs *fs)
+{
+	return gefs_dosync1(fs, 1);
+}
+
+/*
+ * For fsync: return when everything that was written before the call is safe.
+ * One of those who wait at the same time does the work for all of them.
+ */
+int
+gefs_commit(Gefs *fs)
+{
+	uint req;
+	int err;
+
+	KERNEL_ASSERT_LOCKED();
+	req = ++fs->syncreq;
+	while((int)(fs->syncdone - req) < 0){
+		if(atomic_load_int(&fs->rdonly))
+			return EROFS;
+		if(fs->syncbusy){
+			tsleep_nsec(&fs->syncdone, PRIBIO, "gefsfsync", INFSLP);
+			continue;
+		}
+		fs->syncbusy = 1;
+		err = gefs_dosync1(fs, 0);
+		fs->syncbusy = 0;
+		wakeup(&fs->syncdone);
+		if(err != 0)
+			return err;
+	}
+	return 0;
 }
 
 /*
@@ -473,7 +647,12 @@ gefs_sweeptree(Gefs *fs, Tree *t)
 	if (gefs_freetree(fs, t->bp, gen) != 0)
 		panic("freetree");
 
-	if(gen != -1 && (t = gefs_opentree(fs, gen)) != NULL){
+	if(gen == -1)
+		return NULL;
+	gefs_epochstart(fs);
+	t = gefs_opentree(fs, gen);
+	gefs_epochend(fs);
+	if(t != NULL){
 		if(t->nlbl == 0 && t->nref == 0)
 			return t;
 		gefs_closesnap(fs, t);
@@ -708,6 +887,9 @@ Recover:
 				}
 				atomic_add_int_nv(&fs->rdonly, 1);
 			}
+			rw_enter(&fs->synclk, RW_WRITE);
+			gefs_tailwait(fs);
+			rw_exit(&fs->synclk);
 			printf("gefs: ending\n");
 			rw_enter(&fs->quitlk, RW_WRITE);
 			fs->quitrz = 0;

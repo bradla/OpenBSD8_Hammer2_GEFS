@@ -37,6 +37,8 @@ void	gefs_qput(Syncq*, Qent);
 
 Arena*	getarena(vlong);
 void	gefs_syncblk(Gefs*, Blk*);
+void	gefs_startblk(Gefs*, Blk*);
+void	gefs_waitblk(Blk*);
 void	gefs_enqueue(Gefs*, Blk*);
 int	gefs_wbflushall(Gefs*, int);
 void	gefs_wbdrop(Gefs*, Dent*);
@@ -81,6 +83,7 @@ void	gefs_blkdealloc(Gefs*, vlong);
 int	gefs_lowspace(Gefs*, vlong, int, int);
 void	gefs_flushdev(Gefs*);
 void	gefs_unraw(Blk*);
+void	gefs_dropstale(Gefs*);
 void	gefs_setval(Blk*, Kvp*);
 
 Conn*	newconn(int, int, int);
@@ -189,6 +192,7 @@ void	runtasks(int, void*);
 void	runsync(int, void*);
 int	gefs_syncfs(Gefs*);
 int	gefs_dosync(Gefs*);
+int	gefs_commit(Gefs*);
 void	gefs_drain(Gefs*);
 int	gefs_syncwait(Gefs*);
 void	gefs_orphans(Mount*);

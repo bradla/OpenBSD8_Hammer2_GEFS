@@ -29,6 +29,7 @@ vlong	gefs_blkalloc_lk(Gefs*, Arena*, int, int);
 vlong	gefs_blkalloc(Gefs*, int, uint, int);
 int	gefs_blkdealloc_lk(Gefs*, Arena*, vlong);
 static void gefs_invalbuf(Gefs*, vlong, int);
+static void rawstart(Gefs*, Blk*, int);
 Blk*	gefs_initblk(Blk*, vlong, vlong, int);
 int	gefs_readblk(Gefs*, Blk*, struct buf*, Bptr, int);
 
@@ -167,15 +168,32 @@ gefs_setflag(Blk *b, int set, int clr)
 	}
 }
 
+/*
+ * Start to write a block, and wait for that. In between, the block must
+ * not be changed or given back.
+ */
 void
-gefs_syncblk(Gefs *fs, Blk *b)
+gefs_startblk(Gefs *fs, Blk *b)
 {
 	bassert(b, gefs_checkflag(b, Bfinal, 0));
 	bassert(b, b->bp.addr >= 0);
 	tracex("syncblk", b->bp, b->type, -1);
-	if(gefs_rawio(fs, b, B_WRITE) != 0)
+	rawstart(fs, b, B_WRITE);
+}
+
+void
+gefs_waitblk(Blk *b)
+{
+	if(biowait(b->b) != 0)
 		panic("%s: write @%llx", Eio, b->bp.addr);
 	gefs_setflag(b, 0, Bdirty);
+}
+
+void
+gefs_syncblk(Gefs *fs, Blk *b)
+{
+	gefs_startblk(fs, b);
+	gefs_waitblk(b);
 }
 
 /*
@@ -289,8 +307,8 @@ gefs_readblk(Gefs *fs, Blk *b, struct buf *buf, Bptr bp, int flg)
  * block allocating anything from the cache.
  * HACK HACK HACK
  */
-int
-gefs_rawio(Gefs *fs, Blk *b, int rw)
+static void
+rawstart(Gefs *fs, Blk *b, int rw)
 {
 	struct buf *bp;
 	int s;
@@ -308,7 +326,13 @@ gefs_rawio(Gefs *fs, Blk *b, int rw)
 	CLR(bp->b_flags, B_READ | B_WRITE | B_DONE | B_ERROR | B_EINTR);
 	SET(bp->b_flags, B_BUSY | B_RAW | rw);
 	VOP_STRATEGY(fs->dev, bp);
-	return biowait(bp);
+}
+
+int
+gefs_rawio(Gefs *fs, Blk *b, int rw)
+{
+	rawstart(fs, b, rw);
+	return biowait(b->b);
 }
 
 /*
@@ -524,11 +548,17 @@ gefs_mklogblk(Gefs *fs, Arena *a, vlong o)
  * with arena lock held. Duplicates some
  * of the work in allocblk to prevent
  * recursion.
+ *
+ * When the log is loaded, it counts up to the LogSync of the sync that the
+ * superblock is from. A sync doesn't touch the logs where nothing happened,
+ * so what comes next must not look as if it was before that sync: a->needgen
+ * is the LogSync that has to go in front of it.
  */
 int
 gefs_logappend(Gefs *fs, Arena *a, vlong off, vlong len, int op)
 {
-	vlong o, start, end;
+	vlong o, start, end, gen;
+	int err;
 	Blk *lb;
 	char *p;
 
@@ -539,6 +569,14 @@ gefs_logappend(Gefs *fs, Arena *a, vlong off, vlong len, int op)
 		end = start + a->size + 2*Blksz;
 		assert(off >= start);
 		assert(off < end);
+		if((gen = a->needgen) != -1){
+			a->needgen = -1;
+			if((err = gefs_logbarrier(fs, a, gen)) != 0){
+				a->needgen = gen;
+				return err;
+			}
+		}
+		a->logdirty = 1;
 	}
 	lb = a->logtl;
 	bassert(lb, atomic_load_int(&lb->ref) > 0);
@@ -757,6 +795,9 @@ gefs_compresslog(Gefs *fs, Arena *a)
 	a->logtl = b;	/* written back by sync() later */
 	a->nlog = nlog;
 	a->lastlogsz = nlog;
+	/* the old log ends where it did; nothing in this one counts yet */
+	a->logdirty = 1;
+	a->needgen = -1;
 
 	/* May add blocks to new log */
 	for(; i < nblks; i++)
@@ -868,6 +909,37 @@ gefs_keepbuf(Gefs *fs, vlong ba)
 	fs->keep[i] = ba;
 	if(old != 0 && old != ba)
 		gefs_invalbuf(fs, old, 1);
+}
+
+/*
+ * A sync changes the snap tree in several steps, and each one replaces blocks
+ * of the one before. Neither the old superblock nor the new one will refer to
+ * those, so don't write them. They can't be used again before that sync is
+ * done; but somebody who reads the tree as it was may want them, and if they
+ * were thrown out of memory, the disk doesn't have them: then do write them.
+ */
+void
+gefs_dropstale(Gefs *fs)
+{
+	struct buf *b;
+	int i, s;
+
+	if((atomic_load_int(&fs->epoch) & ~Emask) == 0){
+		for(i = 0; i < fs->nstale; i++){
+			s = splbio();
+			b = incore(fs->dev, fs->stale[i]/DEV_BSIZE);
+			if(b == NULL || (b->b_flags & (B_BUSY|B_DELWRI)) != B_DELWRI){
+				splx(s);
+				continue;
+			}
+			bufcache_take(b);
+			buf_acquire(b);
+			buf_undirty(b);
+			splx(s);
+			brelse(b);
+		}
+	}
+	fs->nstale = 0;
 }
 
 int

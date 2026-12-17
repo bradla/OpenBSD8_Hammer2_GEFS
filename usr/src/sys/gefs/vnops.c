@@ -313,7 +313,10 @@ gefs_getmount(Gefs *fs, char *name)
 	rw_init(&mnt->dtablk, IPL_NONE);
 	atomic_swap_uint(&mnt->ref, 1);
 	snprintf(mnt->name, sizeof(mnt->name), "%s", name);
-	if((t = gefs_opensnap(fs, name, &flg)) == nil){
+	gefs_epochstart(fs);
+	t = gefs_opensnap(fs, name, &flg);
+	gefs_epochend(fs);
+	if(t == nil){
 		rw_exit(&fs->mountlk);
 		free(mnt, M_TEMP, sizeof(*mnt));
 		return NULL;
@@ -3301,7 +3304,7 @@ gefs_fsync(void *v)
 	Mount *mnt;
 
 	mnt = vp->v_mount->mnt_data;
-	return gefs_syncwait(mnt->fs);
+	return gefs_commit(mnt->fs);
 }
 
 int

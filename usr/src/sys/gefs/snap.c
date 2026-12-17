@@ -711,9 +711,11 @@ gefs_killblk(Gefs *fs, Tree *t, Bptr bp)
 	 * are the responsibility of the other chain; in this chain, we
 	 * leak it and let the last reference in the other chain clean up
 	 */
-	if(t == &fs->snap)
+	if(t == &fs->snap){
 		dl = &fs->snapdl;
-	else if(bp.gen > t->base)
+		if(fs->nstale < Nstale)
+			fs->stale[fs->nstale++] = bp.addr;
+	}else if(bp.gen > t->base)
 		dl = gefs_getdl(fs, t->memgen, bp.gen);
 	else{
 		gefs_nleak++;					/* debug */

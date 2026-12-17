@@ -47,6 +47,7 @@ enum {
 	Nflushtab = 1024,		/* flush table size */
 	Nmapmax	= 1024,			/* most blocks a Dent remembers */
 	Nkeepbuf = 1024,		/* freed blocks whose buffer we keep */
+	Nstale	= 64,			/* see gefs_dropstale() */
 	Nmapfill = 64,			/* most to look up at once */
 	Nramin	= 4,			/* blocks to read ahead at first */
 	Nramax	= 64,			/* and at most */
@@ -629,6 +630,16 @@ struct Gefs {
 	int	nwb;		/* blocks of all of them */
 	Along	nfreed;		/* blocks freed since the last sync */
 
+	/* see gefs_commit(); the kernel lock protects these */
+	uint	syncreq;	/* how many asked for a sync */
+	uint	syncdone;	/* those up to this one have it */
+	int	syncbusy;	/* one of them is doing it for all */
+
+	/* copies that are still being written, see gefs_tailwait() */
+	Blk	**tail;		/* protected by synclk */
+	int	ntail;
+	int	fixsb1;		/* sb1 on the disk is an old one */
+
 	Along	epoch;	/* reader count << 2 | generation */
 	Aptr	limbo[3]; /* Limbo* */
 	Along	nlimbo;
@@ -660,6 +671,10 @@ struct Gefs {
 	vlong		keep[Nkeepbuf];
 	uint		nkeep;
 
+	/* blocks the snap tree lost since the last sync; under mutlk */
+	vlong		stale[Nstale];
+	int		nstale;
+
 	/* preallocated deferred frees */
 	struct rwlock	bfreelk;
 	short	bfreerz;
@@ -688,6 +703,9 @@ struct Arena {
 	vlong	nlog;		/* number of blocks in log */
 	Bptr	loghd;		/* allocation log */
 	Blk	*logtl;		/* end of the log, open for writing */
+	int	logdirty;	/* the log has entries after its last LogSync */
+	vlong	needgen;	/* put this LogSync before the next; or -1 */
+	int	fixh1;		/* h1 on the disk is an old one */
 	Syncq	*sync;
 };
 

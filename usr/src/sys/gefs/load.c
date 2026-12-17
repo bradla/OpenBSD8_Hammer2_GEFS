@@ -56,7 +56,7 @@ int
 gefs_loadarena(Gefs *fs, Arena *a, Bptr hd)
 {
 	Blk *h0, *h1, *b;
-	int err;
+	int err, fixh1;
 	Bptr bp;
 
 	/*
@@ -73,6 +73,7 @@ gefs_loadarena(Gefs *fs, Arena *a, Bptr hd)
 	b = (h0 != nil) ? h0 : h1;
 	if(b == nil)
 		return -1;
+	fixh1 = (h1 == nil);
 
 	/* otherwise, we could have crashed mid-pass, just load the blocks */
 	bp = hd;
@@ -108,6 +109,7 @@ gefs_loadarena(Gefs *fs, Arena *a, Bptr hd)
 	gefs_setflag(a->logbuf[1], Bstatic, 0);
 	a->h0 = h0->bp;
 	a->h1 = h1->bp;
+	a->fixh1 = fixh1;
 	gefs_dropblk(fs, h0);
 	gefs_dropblk(fs, h1);
 	a->used = a->size;
@@ -278,8 +280,9 @@ gefs_mountfs(struct mount *mp, struct vnode *devvp, const char *fspec,
 		err = EINVAL;
 		goto error2;
 	}
-	if(gefs_unpacksb(fs, sb0->data, Blksz) == -1 &&
-	    gefs_unpacksb(fs, sb1->data, Blksz) == -1){
+	if(gefs_unpacksb(fs, sb0->data, Blksz) != -1)
+		fs->fixsb1 = memcmp(sb0->data, sb1->data, Blksz) != 0;
+	else if(gefs_unpacksb(fs, sb1->data, Blksz) == -1){
 		printf("gefs: both superblocks failed to load\n");
 		err = EINVAL;
 		goto error2;
@@ -306,6 +309,13 @@ gefs_mountfs(struct mount *mp, struct vnode *devvp, const char *fspec,
 	for(i = 0; i < fs->narena; i++){
 		a = &fs->arenas[i];
 		gefs_loadlog(fs, a, a->loghd);
+		/*
+		 * The log on the disk may go on behind the last sync. What
+		 * was not loaded must go away with the next one, or it would
+		 * count then: write all of them once.
+		 */
+		a->needgen = agetv(&fs->qgen);
+		a->logdirty = 1;
 	}
 	fs->dlcmax = 128;
 	fs->dlcache = malloc(fs->dlcmax*sizeof(Dlist*), M_TEMP, M_WAITOK|M_ZERO);

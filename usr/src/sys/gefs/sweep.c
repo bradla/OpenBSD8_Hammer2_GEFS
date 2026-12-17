@@ -90,8 +90,6 @@ gefs_syncfs(Gefs *fs)
 	/* from here on, the tree has everything that was written */
 	if((err = gefs_wbflushall(fs, 0)) != 0)
 		goto Error;
-	/* what is freed from now on may be too late for this one */
-	atomic_swap_uint(&fs->nfreed, 0);
 	tracem("packb");
 	for(mnt = agetp(&fs->mounts); mnt != NULL; mnt = mnt->next){
 		r = agetp(&mnt->root);
@@ -114,6 +112,10 @@ gefs_syncfs(Gefs *fs)
 	gefs_splicedl(fs, &fs->snapdl, &fs->waitdl);
 	fs->waitdl.hd = Zb;
 	fs->waitdl.tl = Zb;
+
+	gefs_epochdrain(fs);
+	/* what is freed from now on may be too late for this one */
+	atomic_swap_uint(&fs->nfreed, 0);
 
 	gefs_flushdev(fs);
 

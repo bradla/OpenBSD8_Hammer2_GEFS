@@ -28,6 +28,7 @@
 vlong	gefs_blkalloc_lk(Gefs*, Arena*, int, int);
 vlong	gefs_blkalloc(Gefs*, int, uint, int);
 int	gefs_blkdealloc_lk(Gefs*, Arena*, vlong);
+static void gefs_invalbuf(Gefs*, vlong, int);
 Blk*	gefs_initblk(Blk*, vlong, vlong, int);
 int	gefs_readblk(Gefs*, Blk*, struct buf*, Bptr, int);
 
@@ -52,6 +53,40 @@ enum {
 
 	Logresv	= 8*Blksz,	/* left for the log, in each arena */
 };
+
+/*
+ * Every use of a block needs a Blk for a moment: keep a few at hand. The
+ * kernel lock protects them, as it does the buffer cache.
+ */
+static Blk *blkfree;
+static int nblkfree;
+
+static Blk*
+gefs_allocblk(void)
+{
+	Blk *b;
+
+	KERNEL_ASSERT_LOCKED();
+	if((b = blkfree) == NULL)
+		return malloc(sizeof(Blk), M_TEMP, M_WAITOK|M_ZERO);
+	blkfree = b->cnext;
+	nblkfree--;
+	memset(b, 0, sizeof(Blk));
+	return b;
+}
+
+static void
+gefs_relblk(Blk *b)
+{
+	KERNEL_ASSERT_LOCKED();
+	if(nblkfree >= 64){
+		free(b, M_TEMP, sizeof(Blk));
+		return;
+	}
+	b->cnext = blkfree;
+	blkfree = b;
+	nblkfree++;
+}
 
 Blk*
 gefs_cget(Gefs *fs, uvlong addr)
@@ -353,7 +388,11 @@ gefs_pickarena(Gefs *fs, uint ty, uint hint, int tries)
 {
 	uint n, r;
 
-	r = atomic_add_int_nv(&fs->roundrobin, 1)/2048;
+	/*
+	 * Stay in one arena for a while: the blocks we free there are the
+	 * next we use, and their buffers are still in memory.
+	 */
+	r = (uint)atomic_add_int_nv(&fs->roundrobin, 1)/16384;
 	if(ty == Tdat)
 		n = hint % (fs->narena - 1) + r + 1;
 	else
@@ -471,6 +510,8 @@ gefs_mklogblk(Gefs *fs, Arena *a, vlong o)
 		lb = a->logbuf[1];
 	bassert(lb, atomic_load_int(&lb->ref) == 1);
 	atomic_swap_uint(&lb->flag, Bstatic);
+	/* this one is written without the buffer cache */
+	gefs_invalbuf(fs, o, 0);
 	gefs_initblk(lb, o, -1, Tlog);
 	traceb("logblk" , lb->bp);
 	lb->lasthold0 = lb->lasthold;
@@ -782,17 +823,59 @@ gefs_blkalloc_lk(Gefs *fs, Arena *a, int seq, int resv)
 	return b;
 }
 
+/* Throw away the buffer of a block that isn't in use, if there is one. */
+static void
+gefs_invalbuf(Gefs *fs, vlong ba, int kept)
+{
+	struct buf *b;
+
+	b = incore(fs->dev, ba/DEV_BSIZE);
+	if(b == NULL || (kept && (ISSET(b->b_flags, B_BUSY) || !b->b_dirtyoff)))
+		return;
+	b = getblk(fs->dev, ba/DEV_BSIZE, Blksz, 0, INFSLP);
+	SET(b->b_flags, B_INVAL);
+	brelse(b);
+}
+
+/*
+ * The block at ba is free now. We never write in place, so each change frees
+ * a block, and the allocator soon comes back to the same addresses. To throw
+ * away the buffer unmaps its memory, which interrupts all other CPUs, and
+ * costs more than the rest of a write: keep the buffers of the last Nkeepbuf
+ * blocks, marked with b_dirtyoff (which is for nfs, like those of
+ * gefs_setsum()). What is in them doesn't matter any more, and they must not
+ * be written. gefs_initblk() takes the mark away.
+ */
+static void
+gefs_keepbuf(Gefs *fs, vlong ba)
+{
+	struct buf *b;
+	vlong old;
+	int s, i;
+
+	if(incore(fs->dev, ba/DEV_BSIZE) == NULL)
+		return;
+	b = getblk(fs->dev, ba/DEV_BSIZE, Blksz, 0, INFSLP);
+	s = splbio();
+	buf_undirty(b);
+	splx(s);
+	gefs_setsum(b, 0);
+	b->b_dirtyoff = 1;
+	brelse(b);
+
+	i = fs->nkeep++ % Nkeepbuf;
+	old = fs->keep[i];
+	fs->keep[i] = ba;
+	if(old != 0 && old != ba)
+		gefs_invalbuf(fs, old, 1);
+}
+
 int
 gefs_blkdealloc_lk(Gefs *fs, Arena *a, vlong ba)
 {
-	struct buf *b;
 	int err;
 
-	if(incore(fs->dev, ba/DEV_BSIZE) != NULL){
-		b = getblk(fs->dev, ba/DEV_BSIZE, Blksz, 0, INFSLP);
-		SET(b->b_flags, B_INVAL);
-		brelse(b);
-	}
+	gefs_keepbuf(fs, ba);
 	if((err = gefs_logappend(fs, a, ba, Blksz, LogFree)) != 0)
 		return err;
 	gefs_freerange(a->free, ba, Blksz);
@@ -886,6 +969,7 @@ gefs_initblk(Blk *b, vlong bp, vlong gen, int ty)
 
 	d = b->b->b_data;
 	gefs_setsum(b->b, 0);
+	b->b->b_dirtyoff = 0;
 	b->type = ty;
 	b->bp.addr = bp;
 	b->bp.hash = -1;
@@ -929,7 +1013,7 @@ gefs_newdblk(Gefs *fs, Tree *t, vlong hint, int seq)
 
 	if((bp = gefs_blkalloc(fs, Tdat, hint, seq)) == -1)
 		return NULL;
-	b = malloc(sizeof(Blk), M_TEMP, M_WAITOK|M_ZERO);
+	b = gefs_allocblk();
 	b->ref = 1;
 	b->b = getblk(fs->dev, bp/DEV_BSIZE, Blksz, 0, INFSLP);
 	gefs_initblk(b, bp, t->memgen, Tdat);
@@ -945,7 +1029,7 @@ gefs_newblk(Gefs *fs, Tree *t, int ty)
 
 	if((bp = gefs_blkalloc(fs, ty, 0, 0)) == -1)
 		return NULL;
-	b = malloc(sizeof(Blk), M_TEMP, M_WAITOK|M_ZERO);
+	b = gefs_allocblk();
 	b->ref = 1;
 	b->b = getblk(fs->dev, bp/DEV_BSIZE, Blksz, 0, INFSLP);
 	gefs_initblk(b, bp, t->memgen, ty);
@@ -1026,13 +1110,26 @@ gefs_finalize(Blk *b)
 static Blk*
 gefs_bread(Gefs *fs, vlong addr, struct buf **bufp, int *err)
 {
-	struct buf *buf;
+	struct buf *buf, key;
 	Blk *b;
 	int s;
 
 	*err = 0;
 	*bufp = NULL;
 	while(1){
+		/* a pinned block has its buffer, so look for that first */
+		s = splbio();
+		key.b_lblkno = addr/DEV_BSIZE;
+		buf = RBT_FIND(buf_rb_bufs, &fs->dev->v_bufs_tree, &key);
+		if(buf != NULL && !ISSET(buf->b_flags, B_BUSY|B_INVAL)){
+			bcstats.cachehits++;
+			SET(buf->b_flags, B_CACHE);
+			bufcache_take(buf);
+			buf_acquire(buf);
+			splx(s);
+			break;
+		}
+		splx(s);
 		if((b = gefs_cget(fs, addr)) != NULL)
 			return b;
 		s = splbio();
@@ -1084,12 +1181,12 @@ gefs_getblk(Gefs *fs, Bptr bp, int flg, int *err)
 	Pend(PFbuf, t0);
 	if(*err != 0)
 		return nil;
-	b = emalloc(sizeof(Blk), 1);
+	b = gefs_allocblk();
 	b->ref = 1;
 	b->b = buf;
 	if((*err = gefs_readblk(fs, b, buf, bp, flg)) != 0){
 		brelse(buf);
-		free(b, M_TEMP, sizeof(Blk));
+		gefs_relblk(b);
 		return nil;
 	}
 	b->bp.hash = bp.hash;
@@ -1125,7 +1222,7 @@ gefs_dropblk(Gefs *fs, Blk *b)
 		bdwrite(b->b);
 	else
 		brelse(b->b);
-	free(b, M_TEMP, sizeof(Blk));
+	gefs_relblk(b);
 	Pend(PFdropblk, t0);
 }
 
@@ -1284,6 +1381,31 @@ Again:
 		atomic_add_int_nv(&fs->nlimbo, -1);
 	}
 	return 1;
+}
+
+/*
+ * For a sync that is about to store which blocks are free: free what still
+ * waits for that. What is missed stays in use on the disk until the next
+ * sync, and for good if the power fails before that. The caller holds mutlk,
+ * so nothing is added; but a reader may need mutlk to go on, when it reads
+ * into memory mapped from a file, so don't wait for long.
+ */
+void
+gefs_epochdrain(Gefs *fs)
+{
+	int i, n;
+
+	for(i = 0; i < 4; i++){
+		/* to free a snapshot takes more than one round */
+		for(n = 0; n < 8 && atomic_load_int(&fs->nlimbo) != 0; n++)
+			if((atomic_load_int(&fs->epoch) & ~Emask) != 0 ||
+			    !gefs_epochclean(fs))
+				break;
+		if(atomic_load_int(&fs->nlimbo) == 0)
+			break;
+		/* a reader; this takes a clock tick or two, if none wakes us */
+		tsleep_nsec(&fs->epoch, PRIBIO, "gefsfree", MSEC_TO_NSEC(1));
+	}
 }
 
 void

@@ -44,7 +44,8 @@ enum {
 	Nrefbuf	= 1024,			/* number of ref incs before syncing */
 	Nfidtab	= 1024,			/* number of fit hash entries */
 	Nflushtab = 1024,		/* flush table size */
-	Nmapmax	= 128,			/* most blocks a Dent remembers */
+	Nmapmax	= 1024,			/* most blocks a Dent remembers */
+	Nkeepbuf = 1024,		/* freed blocks whose buffer we keep */
 	Nmapfill = 64,			/* most to look up at once */
 	Nwbmax	= 256,			/* most blocks that wait for a sync */
 	Nwbatch	= 32,			/* put into the tree at once */
@@ -651,6 +652,10 @@ struct Gefs {
 	/* dirty is not a lock */
 	struct rwlock	bpinlk;
 	Blk		*bpin[128];
+
+	/* addresses of freed blocks whose buffers are kept: gefs_keepbuf() */
+	vlong		keep[Nkeepbuf];
+	uint		nkeep;
 
 	/* preallocated deferred frees */
 	struct rwlock	bfreelk;

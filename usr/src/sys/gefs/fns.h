@@ -41,6 +41,7 @@ void	gefs_wbabandon(Gefs*, Mount*);
 void	gefs_epochstart(Gefs*);
 void	gefs_epochend(Gefs*);
 int	gefs_epochclean(Gefs*);
+void	gefs_epochdrain(Gefs*);
 void	gefs_limbo(Gefs*, int op, Limbo*);
 void	gefs_freeblk(Gefs*, Tree*, Blk*);
 void	gefs_freebp(Gefs*, Tree*, Bptr);

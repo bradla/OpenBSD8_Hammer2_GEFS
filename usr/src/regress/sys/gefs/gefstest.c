@@ -1953,6 +1953,147 @@ t_enospc(void)
 	}
 }
 
+/*
+ * Reading ahead: after a remount nothing is in memory, and files that are read
+ * in order have more and more blocks on their way from the disk. Each block is
+ * full of its own number and that of its file. r0 was written in order, r1 has
+ * holes, r2 was written in a random order. The blocks of g are replaced and
+ * cut off while it is read, and used for another file at once.
+ */
+#define RABLKS	1500
+#define RATAIL	1234
+
+static int
+rahole(int f, int b)
+{
+	return f == 1 && (b * 7) % 13 < 3;
+}
+
+static void
+rafill(uint64_t *buf, int f, int b, int n)
+{
+	int i;
+
+	for (i = 0; i < n * BLK / 8; i++)
+		buf[i] = (uint64_t)(f + 1) << 32 | (b + i / (BLK / 8));
+}
+
+static void
+t_readahead(void)
+{
+	static uint64_t buf[BLK / 8];
+	char name[8];
+	int f, i, b, fd;
+
+	for (f = 0; f < 4; f++) {
+		snprintf(name, sizeof(name), f == 3 ? "g" : "r%d", f);
+		fd = must(open(name, O_RDWR | O_CREAT, 0644), "open");
+		for (i = 0; i < RABLKS; i++) {
+			b = f == 2 ? i * 601 % RABLKS : i;
+			if (rahole(f, b))
+				continue;
+			rafill(buf, f, b, 1);
+			xwrite(fd, buf, BLK, (off_t)b * BLK);
+		}
+		rafill(buf, f, RABLKS, 1);
+		xwrite(fd, buf, RATAIL, (off_t)RABLKS * BLK);
+		close(fd);
+	}
+}
+
+/* read f from off, n bytes in all, sz at once */
+static void
+raread(int fd, int f, off_t off, off_t n, size_t sz)
+{
+	static char buf[64 * BLK];
+	off_t end = (off_t)RABLKS * BLK + RATAIL, o;
+	uint64_t v;
+	ssize_t r, i, want;
+	int b;
+
+	if (end > off + n)
+		end = off + n;
+	for (; off < end; off += r) {
+		r = must(pread(fd, buf, sz, off), "pread");
+		want = (off_t)RABLKS * BLK + RATAIL - off;
+		if (want > (ssize_t)sz)
+			want = sz;
+		if (f == 3 && r == 0)		/* cut off meanwhile */
+			return;
+		if (f != 3 && r != want)
+			errx(1, "FAIL: r%d: %zd of %zd bytes at %lld", f, r,
+			    want, (long long)off);
+		for (i = (8 - off % 8) % 8; i + 8 <= r; i += 8) {
+			o = off + i;
+			b = o / BLK;
+			memcpy(&v, buf + i, 8);
+			if (v == 0 && (f == 3 || rahole(f, b)))
+				continue;
+			if (v != ((uint64_t)(f + 1) << 32 | b) || rahole(f, b))
+				errx(1, "FAIL: file %d block %d has %llx", f,
+				    b, (unsigned long long)v);
+		}
+	}
+}
+
+static void
+t_readaheadcheck(void)
+{
+	static const size_t sizes[] = { 1000, 4096, BLK, 100000, 64 * BLK };
+	static uint64_t buf[8 * BLK / 8];
+	int nr = 7, p, i, f, b, n, st, fd, ofd, bad = 0;
+	pid_t pid[8];
+	char name[8];
+
+	srnd(seed);
+	i = rnd(100);
+	for (p = 0; p <= nr; p++) {
+		if ((pid[p] = must(fork(), "fork")) != 0)
+			continue;
+		srnd(seed * 100 + i * 10 + p);
+		if (p == nr) {			/* the writer */
+			fd = must(open("g", O_RDWR), "open");
+			ofd = must(open("other", O_RDWR | O_CREAT, 0644),
+			    "open");
+			for (i = 0; i < 1500; i++) {
+				b = rnd(RABLKS - 8);
+				n = 1 + rnd(8);
+				rafill(buf, 3, b, n);
+				xwrite(fd, buf, n * BLK, (off_t)b * BLK);
+				memset(buf, 0xff, sizeof(buf));
+				xwrite(ofd, buf, n * BLK, (off_t)b * BLK);
+				if (i % 50 == 0)
+					must(ftruncate(fd, (off_t)(RABLKS / 2 +
+					    rnd(RABLKS / 2)) * BLK),
+					    "ftruncate");
+				if (i % 50 == 25)
+					must(fsync(fd), "fsync");
+			}
+			/* as it was, for the next time */
+			for (b = 0; b < RABLKS; b++) {
+				rafill(buf, 3, b, 1);
+				xwrite(fd, buf, BLK, (off_t)b * BLK);
+			}
+			rafill(buf, 3, RABLKS, 1);
+			xwrite(fd, buf, RATAIL, (off_t)RABLKS * BLK);
+			_exit(0);
+		}
+		f = p < 4 ? p : 3;
+		snprintf(name, sizeof(name), f == 3 ? "g" : "r%d", f);
+		fd = must(open(name, O_RDONLY), "open");
+		raread(fd, f, 0, (off_t)(RABLKS + 1) * BLK, sizes[rnd(5)]);
+		for (i = 0; i < 20; i++)	/* some of it, from anywhere */
+			raread(fd, f, rnd(RABLKS * BLK), rnd(200 * BLK),
+			    sizes[rnd(5)]);
+		_exit(0);
+	}
+	for (p = 0; p <= nr; p++) {
+		must(waitpid(pid[p], &st, 0), "waitpid");
+		bad += st != 0;
+	}
+	ok(bad == 0, "%d processes failed", bad);
+}
+
 /* ---- main ---- */
 
 static const struct test {
@@ -1975,6 +2116,7 @@ static const struct test {
 	{ "fsxtail", t_fsxtail },	{ "tree", t_tree },
 	{ "treecheck", t_treecheck },	{ "parallel", t_parallel },
 	{ "fsync", t_fsync },		{ "enospc", t_enospc },
+	{ "readahead", t_readahead },	{ "readaheadcheck", t_readaheadcheck },
 	{ NULL, NULL }
 };
 
@@ -2033,8 +2175,10 @@ main(int argc, char *argv[])
 
 	snprintf(dir, sizeof(dir), "%s/t_%s", argv[1],
 	    t->fn == t_treecheck ? "tree" :
-	    t->fn == t_smallcheck ? "small" : t->name);
+	    t->fn == t_smallcheck ? "small" :
+	    t->fn == t_readaheadcheck ? "readahead" : t->name);
 	if (t->fn != t_treecheck && t->fn != t_smallcheck &&
+	    t->fn != t_readaheadcheck &&
 	    mkdir(dir, 0755) == -1)
 		err(1, "FAIL: mkdir %s", dir);
 

@@ -29,6 +29,7 @@ typedef struct Syncq	Syncq;
 typedef struct Trace	Trace;
 typedef struct Tree	Tree;
 typedef struct Qid	Qid;
+typedef struct Rahead	Rahead;
 typedef struct Val	Val;
 typedef struct Xdir	Xdir;
 
@@ -47,6 +48,8 @@ enum {
 	Nmapmax	= 1024,			/* most blocks a Dent remembers */
 	Nkeepbuf = 1024,		/* freed blocks whose buffer we keep */
 	Nmapfill = 64,			/* most to look up at once */
+	Nramin	= 4,			/* blocks to read ahead at first */
+	Nramax	= 64,			/* and at most */
 	Nwbmax	= 256,			/* most blocks that wait for a sync */
 	Nwbatch	= 32,			/* put into the tree at once */
 	Ndtab	= 1024,			/* number of dir tab entries */
@@ -744,6 +747,12 @@ struct Dent {
 	int	nmap;
 	vlong	mapnext;	/* a search for this one: reading in order */
 
+	/* reading ahead, see gefs_ramiss(); only hints */
+	vlong	ranext;		/* a read from here: reading in order */
+	vlong	raend;		/* the blocks before this are on their way */
+	vlong	ramark;		/* start more when a read gets here; 0: don't */
+	int	rawin;		/* how many blocks ahead */
+
 	/* what is newer than the tree, see gefs_wbwrite() */
 	struct Wbtree	wblk;	/* blocks; protected by lk */
 	char	wstat;		/* size, mode, mtime; protected by lk */
@@ -755,6 +764,14 @@ struct Dent {
 		char	buf[Maxent];
 		void	*auth;
 	};
+};
+
+/* A read that may have to wait for the disk: what else it could start. */
+struct Rahead {
+	Dent	*de;
+	vlong	off;		/* the block it is at */
+	vlong	end;		/* where the read ends */
+	int	seq;		/* it goes on where the last one ended */
 };
 
 struct Cron {

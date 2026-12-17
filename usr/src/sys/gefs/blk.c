@@ -1106,9 +1106,11 @@ gefs_finalize(Blk *b)
  * may even be in limbo, where it stays until all readers are gone,
  * including the one that is waiting here.
  * Returns the pinned block, or NULL with either *err or *bufp set.
+ *
+ * If it has to wait for the disk, ra says what to read ahead meanwhile.
  */
 static Blk*
-gefs_bread(Gefs *fs, vlong addr, struct buf **bufp, int *err)
+gefs_bread(Gefs *fs, vlong addr, struct buf **bufp, Rahead *ra, int *err)
 {
 	struct buf *buf, key;
 	Blk *b;
@@ -1153,6 +1155,8 @@ gefs_bread(Gefs *fs, vlong addr, struct buf **bufp, int *err)
 		bcstats.numreads++;
 		VOP_STRATEGY(fs->dev, buf);
 		curproc->p_ru.ru_inblock++;
+		if(ra != NULL)
+			gefs_ramiss(fs, ra);
 		if((*err = biowait(buf)) != 0){
 			brelse(buf);
 			return NULL;
@@ -1162,8 +1166,46 @@ gefs_bread(Gefs *fs, vlong addr, struct buf **bufp, int *err)
 	return NULL;
 }
 
+/*
+ * Start to read a block that will be wanted soon, if it isn't in memory, and
+ * don't wait for it. The buffer stays busy until the read is done, so it
+ * doesn't matter if the block is freed before that: whoever gets it next
+ * waits for the buffer. If the read fails, the buffer goes away, and the one
+ * who really wants the block tries again. gefs_readblk() checks the checksum,
+ * as for any block that it sees for the first time.
+ * Returns 1 if it started a read.
+ */
+int
+gefs_prefetch(Gefs *fs, vlong addr)
+{
+	struct buf *buf;
+
+	if(incore(fs->dev, addr/DEV_BSIZE) != NULL)
+		return 0;
+	buf = getblk(fs->dev, addr/DEV_BSIZE, Blksz, 0, MSEC_TO_NSEC(20));
+	if(buf == NULL)
+		return 0;
+	if(ISSET(buf->b_flags, B_DONE|B_DELWRI)){
+		brelse(buf);
+		return 0;
+	}
+	gefs_setsum(buf, 0);
+	SET(buf->b_flags, B_READ|B_ASYNC);
+	bcstats.pendingreads++;
+	bcstats.numreads++;
+	VOP_STRATEGY(fs->dev, buf);
+	curproc->p_ru.ru_inblock++;
+	return 1;
+}
+
 Blk*
 gefs_getblk(Gefs *fs, Bptr bp, int flg, int *err)
+{
+	return gefs_getblkra(fs, bp, flg, NULL, err);
+}
+
+Blk*
+gefs_getblkra(Gefs *fs, Bptr bp, int flg, Rahead *ra, int *err)
 {
 	struct buf *buf;
 	Blk *b;
@@ -1173,7 +1215,7 @@ gefs_getblk(Gefs *fs, Bptr bp, int flg, int *err)
 	 * this sucks a bit; we keep the pinned, until we drop it;
 	 * we're exclusive, but we don't need to be.
 	 */
-	if((b = gefs_bread(fs, bp.addr, &buf, err)) != NULL){
+	if((b = gefs_bread(fs, bp.addr, &buf, ra, err)) != NULL){
 		Pnote(PFshared);
 		Pend(PFgetblk, t0);
 		return b;

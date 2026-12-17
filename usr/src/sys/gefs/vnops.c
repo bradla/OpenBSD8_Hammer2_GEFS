@@ -3043,9 +3043,84 @@ Again:
 	return error;
 }
 
+/*
+ * Reading ahead. It starts when a read has to wait for the disk, so that
+ * files in memory don't pay for it: gefs_ramiss() starts to read the rest of
+ * the request too, and some blocks after it if the file is read in order.
+ * From then on, de->ramark is where gefs_ramore() starts more, long before
+ * the reader gets to the end of what is on its way, and twice as much each
+ * time, up to Nramax blocks. It ends when there is nothing left that isn't in
+ * memory.
+ *
+ * The caller holds de->lk, so the blocks are the ones of the file. The fields
+ * in the Dent are only hints: two who read the same file confuse them, but
+ * all that can happen is that too much or too little is read.
+ */
+static int
+gefs_rastart(Gefs *fs, Tree *t, Dent *de, vlong off, vlong end)
+{
+	Bptr bp;
+	int n;
+
+	n = 0;
+	if(end > de->d.length)
+		end = de->d.length;
+	for(; off < end; off += Blksz){
+		if(gefs_wbfind(de, off) != NULL)
+			continue;
+		/* without t, only what is known: the caller has a buffer */
+		if(t == NULL){
+			if(!gefs_mapget(de, off, &bp))
+				break;
+		}else if(gefs_findblk(fs, t, de, off, end, &bp) != 0)
+			break;
+		n += gefs_prefetch(fs, bp.addr);
+	}
+	de->raend = off;
+	return n;
+}
+
+void
+gefs_ramiss(Gefs *fs, Rahead *ra)
+{
+	Dent *de;
+	vlong next, end;
+
+	de = ra->de;
+	next = ra->off + Blksz;
+	end = MIN(ra->end, next + Nramax*Blksz);
+	if(ra->seq){
+		de->rawin = Nramin;
+		end = MAX(end, next + Nramin*Blksz);
+	}
+	if(end <= next)
+		return;
+	gefs_rastart(fs, NULL, de, next, end);
+	de->ramark = next;
+}
+
+static void
+gefs_ramore(Gefs *fs, Tree *t, Rahead *ra)
+{
+	Dent *de;
+	vlong next, end;
+
+	de = ra->de;
+	next = ra->off + Blksz;
+	end = MIN(ra->end, next + Nramax*Blksz);
+	if(ra->seq){
+		de->rawin = MIN(MAX(2*de->rawin, Nramin), Nramax);
+		end = MAX(end, next + de->rawin*Blksz);
+	}
+	de->ramark = 0;
+	if(gefs_rastart(fs, t, de, MAX(next, de->raend), end) != 0)
+		de->ramark = next + (de->raend - next)/2;
+}
+
 /* The block at o, for a read that goes on to end. */
 Blk*
-gefs_readb(Gefs *fs, Tree *t, Dent *d, vlong o, vlong end, vlong *fop, int *err)
+gefs_readb(Gefs *fs, Tree *t, Dent *d, vlong o, vlong end, vlong *fop,
+    Rahead *ra, int *err)
 {
 	Wblk *w;
 	Bptr bp;
@@ -3056,7 +3131,7 @@ gefs_readb(Gefs *fs, Tree *t, Dent *d, vlong o, vlong end, vlong *fop, int *err)
 		return gefs_holdblk(w->b);
 	if((*err = gefs_findblk(fs, t, d, o - *fop, end, &bp)) != 0)
 		return NULL;
-	return gefs_getblk(fs, bp, GBraw, err);
+	return gefs_getblkra(fs, bp, GBraw, ra, err);
 }
 
 int
@@ -3068,6 +3143,7 @@ gefs_read1(struct vnode *vp, struct uio *uio)
 	Dent *de;
 	Tree *t;
 	Blk *b;
+	Rahead ra;
 	int err;
 
 	mnt = vp->v_mount->mnt_data;
@@ -3086,8 +3162,18 @@ gefs_read1(struct vnode *vp, struct uio *uio)
 	o = uio->uio_offset;
 	if(o + c > de->d.length)
 		c = de->d.length - o;
+	ra.de = de;
+	ra.end = o + c;
+	/* not for the first bytes of a file: there may be no more reads */
+	ra.seq = (o == 0) ? c >= Blksz : o == de->ranext;
+	if(!ra.seq || o == 0)
+		de->ramark = 0;
+	de->ranext = ra.end;
 	while(c > 0){
-		b = gefs_readb(fs, t, de, o, o + c, &fo, &err);
+		ra.off = o & ~(vlong)(Blksz-1);
+		if(de->ramark != 0 && o >= de->ramark)
+			gefs_ramore(fs, t, &ra);
+		b = gefs_readb(fs, t, de, o, ra.end, &fo, &ra, &err);
 		if(b == NULL && err != ENOENT){
 			rw_exit(&de->lk);
 			gefs_epochend(fs);

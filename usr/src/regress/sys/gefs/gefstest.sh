@@ -99,6 +99,16 @@ remount)
 		t treecheck || fail "after remount $i"
 	done
 	;;
+readahead)
+	# files that are read in order when nothing is in memory
+	setup 512
+	t readahead || exit 1
+	for i in 1 2 3 4 5; do
+		doumount; domount
+		$GEFSTEST -s $((SEED * 10 + i)) readaheadcheck $MNT ||
+		    fail "after remount $i"
+	done
+	;;
 crash)
 	# Copy the disk while the file system is mounted and idle after a
 	# sync: that is the disk as a power failure would leave it.

@@ -248,6 +248,12 @@ damaged)
 rootdir)
 	# the directory that the file system is mounted on
 	setup 256
+	# a new one belongs to root:wheel, and files made in it do too
+	[ "$(stat -f '%p %u %g' $MNT)" = "40755 0 0" ] ||
+	    fail "new file system: $(stat -f '%p %u %g' $MNT)"
+	touch $MNT/new; mkdir $MNT/newdir
+	[ "$(stat -f '%u %g' $MNT/new $MNT/newdir | uniq)" = "0 0" ] ||
+	    fail "new files: $(stat -f '%u %g' $MNT/new $MNT/newdir)"
 	chmod 711 $MNT; chown 32767:32766 $MNT
 	want="40711 32767 32766"
 	for i in 1 2 3; do

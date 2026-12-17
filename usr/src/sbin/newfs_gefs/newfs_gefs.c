@@ -284,19 +284,19 @@ initadm(Blk *r, Blk *u, int nu)
 	setval(r, &kv);
 
 	/* stupid quirk, we sort by length and then alphabet.. */
-	fillxdir(&d, Qctl, "ctl", GEFS_QTFILE, 0664, 0);
+	fillxdir(&d, Qctl, "ctl", GEFS_QTFILE, 0644, 0);
 	dir2kv(Qadmroot, &d, &kv, vbuf, sizeof(vbuf));
 	setval(r, &kv);
 
-	fillxdir(&d, Qadmuser, "users", GEFS_QTFILE, 0664, nu);
+	fillxdir(&d, Qadmuser, "users", GEFS_QTFILE, 0644, nu);
 	dir2kv(Qadmroot, &d, &kv, vbuf, sizeof(vbuf));
 	setval(r, &kv);
 
-	fillxdir(&d, Qstatus, "status", GEFS_QTFILE, 0664, 0);
+	fillxdir(&d, Qstatus, "status", GEFS_QTFILE, 0644, 0);
 	dir2kv(Qadmroot, &d, &kv, vbuf, sizeof(vbuf));
 	setval(r, &kv);
 
-	fillxdir(&d, Qadmroot, "", GEFS_QTDIR, GEFS_DMDIR|0775, 0);
+	fillxdir(&d, Qadmroot, "", GEFS_QTDIR, GEFS_DMDIR|0755, 0);
 	dir2kv(-1, &d, &kv, vbuf, sizeof(vbuf));
 	setval(r, &kv);
 
@@ -317,7 +317,7 @@ initroot(Blk *r)
 	Xdir d;
 
 	/* nb: values must be inserted in key order */
-	fillxdir(&d, Qmainroot, "", GEFS_QTDIR, GEFS_DMDIR|0775, 0);
+	fillxdir(&d, Qmainroot, "", GEFS_QTDIR, GEFS_DMDIR|0755, 0);
 	dir2kv(-1, &d, &kv, vbuf, sizeof(vbuf));
 	setval(r, &kv);
 

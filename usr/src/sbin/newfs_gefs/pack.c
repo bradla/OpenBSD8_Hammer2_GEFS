@@ -569,8 +569,8 @@ fillxdir(Xdir *d, int64_t qid, char *name, int type, int mode, int64_t len)
 	d->mtime = 0;
 	d->length = len;
 	d->name = name;
-	d->uid = -1;
-	d->gid = -1;
+	d->uid = 0;
+	d->gid = 0;
 	d->muid = 0;
 }
 

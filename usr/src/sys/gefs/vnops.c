@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/fcntl.h>
 #include <sys/lockf.h>
+#include <sys/dirent.h>
 #include <miscfs/fifofs/fifo.h>
 #include <uvm/uvm_extern.h>
 #include <uvm/uvm_vnode.h>
@@ -32,6 +33,28 @@ const struct vops gefs_fifoops;
 #endif
 int gefs_read1(struct vnode *vp, struct uio *uio);
 
+/*
+ * The tree of mnt, to change it; caller holds fs->mutlk. A tree that another
+ * snapshot also names (gefs snap) or that a fork came from must not change
+ * any more: move to a new generation first. Also when nothing was written
+ * since the last sync: gefs_updatesnap() keeps a clean tree, and a mount of
+ * the snapshot shares it in memory (gefs_opentree()), so it would see what we
+ * write now, and still have it after we moved on.
+ */
+static Tree*
+gefs_mutroot(Mount *mnt)
+{
+	Tree *r;
+
+	r = agetp(&mnt->root);
+	if(r->nlbl != 1 || r->nref != 0) {
+		r->dirty = 1;
+		r = gefs_updatesnap(mnt->fs, r, mnt->name, mnt->flag);
+		atomic_swap_ptr(&mnt->root, r);
+	}
+	return r;
+}
+
 int
 gefs_upsert(Mount *mnt, Msg *m, int nm)
 {
@@ -39,11 +62,7 @@ gefs_upsert(Mount *mnt, Msg *m, int nm)
 
 	if(!(mnt->flag & Lmut))
 		return EROFS;
-	r = agetp(&mnt->root);
-	if(r->nlbl != 1 || r->nref != 0) {
-		r = gefs_updatesnap(mnt->fs, r, mnt->name, mnt->flag);
-		atomic_swap_ptr(&mnt->root, r);
-	}
+	r = gefs_mutroot(mnt);
 	return gefs_btupsert(mnt->fs, r, m, nm);
 }
 
@@ -55,11 +74,7 @@ gefs_push(Mount *mnt, Key *cur, char *kbuf, int *err)
 	*err = EROFS;
 	if(!(mnt->flag & Lmut) || atomic_load_int(&mnt->fs->rdonly))
 		return 0;
-	r = agetp(&mnt->root);
-	if(r->nlbl != 1 || r->nref != 0) {
-		r = gefs_updatesnap(mnt->fs, r, mnt->name, mnt->flag);
-		atomic_swap_ptr(&mnt->root, r);
-	}
+	r = gefs_mutroot(mnt);
 	return gefs_btpush(mnt->fs, r, cur, kbuf, err);
 }
 
@@ -231,12 +246,32 @@ gefs_uncache(struct vnode *dvp, char *name, long len)
 	cache_lookup(dvp, &vp, &cn);
 }
 
+/*
+ * The same, or with name NULL cache_purge(), in each mount of the snapshot:
+ * each has its own vnode of the directory, and its own entries. These do not
+ * sleep, so vlk can be held for them.
+ */
+static void
+gefs_uncacheall(Dent *dde, char *name, long len)
+{
+	Dvp *dv;
+
+	rw_enter(&dde->vlk, RW_READ);
+	for(dv = dde->vps; dv != NULL; dv = dv->next){
+		if(name == NULL)
+			cache_purge(dv->vp);
+		else
+			gefs_uncache(dv->vp, name, len);
+	}
+	rw_exit(&dde->vlk);
+}
+
 static void
 gefs_namechg(Mount *mnt, struct vnode *dvp, struct componentname *cnp)
 {
 	membar_producer();
 	atomic_add_int_nv(&mnt->nname, 1);
-	gefs_uncache(dvp, cnp->cn_nameptr, cnp->cn_namelen);
+	gefs_uncacheall(dvp->v_data, cnp->cn_nameptr, cnp->cn_namelen);
 }
 
 /* vp NULL: there is no such name. nname is from before the tree was read. */
@@ -279,7 +314,7 @@ gefs_clunkdent(Mount *mnt, Dent *de)
 	rw_exit(&mnt->dtablk);
 	KASSERT(!de->wqueued && RBT_EMPTY(Wbtree, &de->wblk));
 	lf_purgelocks(&de->lockf);
-	free(de->scan, M_TEMP, sizeof(Scan));
+	free(de->dcur, M_TEMP, Ndcur*sizeof(Dcur));
 	free(de->map, M_TEMP, de->nmap * sizeof(Dmap));
 	free(de, M_TEMP, sizeof(Dent));
 }
@@ -444,9 +479,13 @@ gefs_vget(struct mount *mp, ino_t ino, struct vnode **vpp)
 }
 
 /*
- * Return de's vnode, referenced and locked, creating it on first
- * use.  Each file must have exactly one vnode at a time: unveil,
- * the name cache, UVM and rename all compare vnode pointers.
+ * Return de's vnode in mp, referenced and locked, creating it on first
+ * use.  Each file must have exactly one vnode at a time in a mount:
+ * unveil, the name cache, UVM and rename all compare vnode pointers.
+ * A snapshot mounted in two places has two vnodes for each file, like a
+ * file seen through mount_null: each must say which mount it is in, or
+ * umount and vflush would take the wrong one.  gefs_eachvp() reaches
+ * all of them.
  *
  * Consumes the caller's reference on de, whatever the outcome:
  * a vnode holds exactly one, which gefs_reclaim() drops.
@@ -455,34 +494,56 @@ gefs_vget(struct mount *mp, ino_t ino, struct vnode **vpp)
 int
 gefs_dent2vp(struct mount *mp, Mount *mnt, Dent *de, struct vnode **vpp)
 {
-	struct vnode *vp;
+	struct vnode *vp, *nvp;
+	Dvp *dv, *ndv;
 	int err;
 
 	*vpp = NULL;
+	nvp = NULL;
+	ndv = NULL;
 	rw_enter(&de->vlk, RW_WRITE);
-	while((vp = de->vp) != NULL){
+	for(;;){
+		for(dv = de->vps; dv != NULL; dv = dv->next)
+			if(dv->vp->v_mount == mp)
+				break;
+		if(dv != NULL){
+			vp = dv->vp;
+			rw_exit(&de->vlk);
+			err = vget(vp, LK_EXCLUSIVE);
+			if(err == 0 && vp->v_data == de){
+				gefs_clunkdent(mnt, de);	/* vp already holds one */
+				*vpp = vp;
+				goto Done;
+			}
+			if(err == 0)
+				vput(vp);	/* recycled for another file meanwhile */
+			else if(err != ENOENT){
+				gefs_clunkdent(mnt, de);
+				goto Done;
+			}
+			/* being reclaimed: gefs_reclaim() takes it off; look again */
+			rw_enter(&de->vlk, RW_WRITE);
+			continue;
+		}
+		if(nvp != NULL)
+			break;
+		/*
+		 * Not with vlk held: getnewvnode() may recycle the vnode of de
+		 * in another mount, and gefs_reclaim() of that one takes vlk.
+		 * Someone else may make ours meanwhile, so look again after.
+		 */
 		rw_exit(&de->vlk);
-		err = vget(vp, LK_EXCLUSIVE);
-		if(err == 0 && vp->v_data == de){
-			gefs_clunkdent(mnt, de);	/* vp already holds one */
-			*vpp = vp;
-			return 0;
-		}
-		if(err == 0)
-			vput(vp);	/* recycled for another file meanwhile */
-		else if(err != ENOENT){
+		if((err = getnewvnode(VT_GEFS, mp, &gefs_vops, &nvp)) != 0){
+			nvp = NULL;
 			gefs_clunkdent(mnt, de);
-			return err;
+			goto Done;
 		}
-		/* being reclaimed: gefs_reclaim() clears de->vp; look again */
+		ndv = malloc(sizeof(Dvp), M_TEMP, M_WAITOK|M_ZERO);
 		rw_enter(&de->vlk, RW_WRITE);
 	}
 
-	if((err = getnewvnode(VT_GEFS, mp, &gefs_vops, &vp)) != 0){
-		rw_exit(&de->vlk);
-		gefs_clunkdent(mnt, de);
-		return err;
-	}
+	vp = nvp;
+	nvp = NULL;
 	vp->v_data = de;
 	if(de->d.qid.type & GEFS_QTDIR)
 		vp->v_type = VDIR;
@@ -494,12 +555,67 @@ gefs_dent2vp(struct mount *mp, Mount *mnt, Dent *de, struct vnode **vpp)
 		vp->v_type = VREG;
 	if(de->up == -1)
 		vp->v_flag |= VROOT;
-	de->vp = vp;
+	ndv->vp = vp;
+	ndv->next = de->vps;
+	de->vps = ndv;
+	ndv = NULL;
+	membar_producer();	/* see gefs_eachvp() */
+	de->nvp++;
 	de->used = 1;
 	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
 	rw_exit(&de->vlk);
 	*vpp = vp;
-	return 0;
+	err = 0;
+Done:
+	if(nvp != NULL){
+		/* not needed after all; gefs_inactive/gefs_reclaim see no Dent */
+		nvp->v_type = VBAD;
+		vrele(nvp);
+	}
+	free(ndv, M_TEMP, sizeof(Dvp));
+	return err;
+}
+
+/*
+ * Call fn on each vnode of de (one per mount the file is used in). vp is
+ * one of them that the caller holds, or NULL. fn may sleep and come back
+ * here (uvm writes changed pages), so no lock is held while it runs: each
+ * vnode is referenced instead. Vnodes being cleaned out are skipped.
+ */
+void
+gefs_eachvp(Dent *de, struct vnode *vp, void (*fn)(struct vnode*, void*),
+    void *arg)
+{
+	struct vnode **v;
+	Dvp *dv;
+	int i, n, max;
+
+	/*
+	 * Nearly always the only one. A vnode made later does not count:
+	 * nvp goes up before it is used, so it sees what we changed.
+	 */
+	if(vp != NULL && atomic_load_int(&de->nvp) <= 1){
+		membar_consumer();
+		fn(vp, arg);
+		return;
+	}
+	rw_enter(&de->vlk, RW_READ);
+	max = de->nvp;
+	n = 0;
+	v = NULL;
+	if(max > 0){
+		v = mallocarray(max, sizeof(*v), M_TEMP, M_WAITOK);
+		/* vlk keeps them from gefs_reclaim(); the vget()s, after */
+		for(dv = de->vps; dv != NULL && n < max; dv = dv->next)
+			if(vget(dv->vp, LK_NOWAIT) == 0)
+				v[n++] = dv->vp;
+	}
+	rw_exit(&de->vlk);
+	for(i = 0; i < n; i++)
+		fn(v[i], arg);
+	for(i = 0; i < n; i++)
+		vrele(v[i]);
+	free(v, M_TEMP, max * sizeof(*v));
 }
 
 void
@@ -1296,8 +1412,9 @@ gefs_gone(Mount *mnt, Dent *de, int orphan)
  * Called without locks, uvm may need them to get its pages.
  */
 static void
-gefs_setsize(struct vnode *vp, Dent *de)
+gefs_setsize1(struct vnode *vp, void *arg)
 {
+	Dent *de = arg;
 	vlong n;
 
 	if(vp->v_type != VREG)
@@ -1307,6 +1424,32 @@ gefs_setsize(struct vnode *vp, Dent *de)
 		uvm_vnp_setsize(vp, n);
 	}while(n != de->d.length);
 }
+
+/* in every mount that has a vnode of the file */
+static void
+gefs_setsize(struct vnode *vp, Dent *de)
+{
+	gefs_eachvp(de, vp, gefs_setsize1, de);
+}
+
+static void
+gefs_uncache1(struct vnode *vp, void *arg)
+{
+	uvm_vnp_uncache(vp);
+}
+
+static void
+gefs_vnpuncache(struct vnode *vp)
+{
+	gefs_eachvp(vp->v_data, vp, gefs_uncache1, NULL);
+}
+
+static void
+gefs_shrink1(struct vnode *vp, void *arg)
+{
+	uvm_vnp_setsize(vp, *(vlong*)arg);
+}
+
 
 int
 gefs_remove1(struct vnode *dvp, struct vnode *vp, struct componentname *cnp)
@@ -1432,7 +1575,7 @@ gefs_remove1(struct vnode *dvp, struct vnode *vp, struct componentname *cnp)
 		goto Error1;
 	gefs_namechg(mnt, dvp, cnp);
 	if(vp->v_type == VDIR)
-		cache_purge(vp);	/* what we know about names in it */
+		gefs_uncacheall(dent, NULL, 0);	/* what we know about names in it */
 	if(last)
 		gefs_gone(mnt, dent, orphan);
 	else
@@ -2396,7 +2539,7 @@ gefs_write(void *v)
 	 * us to write pages that were changed, so no locks yet.
 	 */
 	grown = 0;
-	uvm_vnp_uncache(vp);
+	gefs_vnpuncache(vp);
 	if((err = gefs_admit(fs, 1, uio->uio_resid)) != 0)
 		return err;
 	/* a block more if it starts in the middle of one, the tail, Owstat */
@@ -2529,7 +2672,7 @@ done:
 	if(grown)
 		gefs_setsize(vp, de);
 	/* and what was read in while we were busy */
-	uvm_vnp_uncache(vp);
+	gefs_vnpuncache(vp);
 	Pend(PFwrite, t0);
 	return 0;
 
@@ -2598,6 +2741,7 @@ gefs_setattr(void *v)
 	char tkbuf[Offksz], tvbuf[Ptrsz];
 	Msg mb[2];
 	int nm, resize;
+	vlong sz;
 	Bptr tbp;
 	Xdir n;
 	Tree *t;
@@ -2617,9 +2761,11 @@ gefs_setattr(void *v)
 	resize = 0;
 	if(vap->va_size != VNOVAL && vp->v_type == VREG){
 		resize = 1;
-		uvm_vnp_uncache(vp);
-		if(vap->va_size < de->d.length)
-			uvm_vnp_setsize(vp, vap->va_size);
+		gefs_vnpuncache(vp);
+		if(vap->va_size < de->d.length){
+			sz = vap->va_size;
+			gefs_eachvp(de, vp, gefs_shrink1, &sz);
+		}
 	}
 	opbuf = emalloc(Kvmax, 1);
 	strs = emalloc(65536, 1);
@@ -2823,7 +2969,7 @@ Error:
 		gefs_chsend(fs->admchan, am);
 	if(resize){
 		gefs_setsize(vp, de);
-		uvm_vnp_uncache(vp);
+		gefs_vnpuncache(vp);
 	}
 	return err;
 }
@@ -2948,7 +3094,7 @@ Again:
 			    tn->cn_cred->cr_uid != tde->d.uid)
 				error = EPERM;
 			else
-				uvm_vnp_uncache(tvp);
+				gefs_vnpuncache(tvp);
 		}
 		tde = NULL;
 		if(error == 0 || error == ENOENT)
@@ -3070,9 +3216,9 @@ Again:
 		gefs_namechg(mnt, tdvp, tn);
 		/* a directory that moved has another ".." */
 		if(fvp->v_type == VDIR)
-			cache_purge(fvp);
+			gefs_uncacheall(de, NULL, 0);
 		if(tvp != NULL && tvp->v_type == VDIR)
-			cache_purge(tvp);
+			gefs_uncacheall(tvp->v_data, NULL, 0);
 	}
 	rw_exit(&de->lk);
 	if(error == 0 && tde != NULL){
@@ -3271,81 +3417,202 @@ gefs_read(void *v)
 	return err;
 }
 
+/*
+ * readdir offsets: 0 is the start, 1 is after ".", 2 after "..", and
+ * after a name it is this cookie. Names are kept in order of length,
+ * then bytes, not by cookie; so a reader is found again by the cookie
+ * in de->dcur, which has its name, and only when that is gone by
+ * looking for the cookie from the start.
+ */
+static vlong
+dircookie(char *name, int n)
+{
+	uint64_t h, w;
+
+	h = 0xcbf29ce484222325ULL ^ n;
+	for(; n >= 8; n -= 8, name += 8){
+		__builtin_memcpy(&w, name, 8);
+		h = (h ^ w) * 0x100000001b3ULL;
+		h ^= h >> 29;
+	}
+	for(; n > 0; n--, name++)
+		h = (h ^ (uchar)*name) * 0x100000001b3ULL;
+	h ^= h >> 32;
+	h *= 0x9e3779b97f4a7c15ULL;
+	h ^= h >> 29;
+	return (h & ((1ULL<<62) - 1)) + 3;
+}
+
+static int
+dirtype(Kvp *kv)
+{
+	char *v;
+
+	v = kv->v.v;
+	if(UNPACK64(v) & GEFS_FSYMLINK)
+		return DT_LNK;
+	if((UNPACK64(v) & GEFS_FDEVNOD) && kv->v.nv >= 65)
+		switch(UNPACK32(v + 61)){	/* see packdval() */
+		case GEFS_DEVBLK:	return DT_BLK;
+		case GEFS_DEVCHR:	return DT_CHR;
+		case GEFS_DEVSOCK:	return DT_SOCK;
+		case GEFS_DEVFIFO:	return DT_FIFO;
+		}
+	if(UNPACK32(v + 21) & GEFS_DMDIR)
+		return DT_DIR;
+	return DT_REG;
+}
+
+static int
+putdirent(char *p, uvlong ino, int type, char *name, int n, vlong off)
+{
+	struct dirent *dp;
+	int reclen;
+
+	dp = (struct dirent *)p;
+	reclen = DIRENT_RECSIZE(n);
+	dp->d_fileno = ino;
+	dp->d_off = off;
+	dp->d_reclen = reclen;
+	dp->d_type = type;
+	dp->d_namlen = n;
+	memset(dp->__d_padding, 0, sizeof(dp->__d_padding));
+	memcpy(dp->d_name, name, n);
+	memset(dp->d_name + n, 0, reclen - offsetof(struct dirent, d_name) - n);
+	return reclen;
+}
+
+/* remember where a reader is; dc is where it was, if known */
+static void
+savedcur(Dent *de, Dcur *dc, vlong off, char *name, int n)
+{
+	if(dc == nil){
+		if(de->dcur == nil
+		&& (de->dcur = malloc(Ndcur*sizeof(Dcur), M_TEMP,
+		    M_NOWAIT | M_ZERO)) == nil)
+			return;
+		dc = &de->dcur[de->ndcur];
+		de->ndcur = (de->ndcur + 1) % Ndcur;
+	}
+	dc->cookie = off;
+	dc->nname = n;
+	memcpy(dc->name, name, n);
+}
+
 int
 gefs_readdir(void *v)
 {
 	struct vop_readdir_args *ap = v;
 	struct vnode *vp = ap->a_vp;
 	struct uio *uio = ap->a_uio;
-	char pfx[Dpfxsz];
-	char buf[512];
-	int ns, nd, err;
+	char pfx[Dpfxsz], last[Maxent], *buf, *name, *ek, *lastp;
+	int i, n, nbuf, nname, nlast, reclen, found, err;
+	vlong off, c;
 	Mount *mnt;
+	Dcur *dc;
 	Gefs *fs;
-	Dent *dent;
-	Tree *t;
+	Dent *de;
 	Scan *s;
 
+	if(uio->uio_rw != UIO_READ || uio->uio_offset < 0)
+		return EINVAL;
 	mnt = vp->v_mount->mnt_data;
 	fs = mnt->fs;
-	gefs_epochstart(fs);
+	de = vp->v_data;
+	off = uio->uio_offset;
+	nbuf = MIN(uio->uio_resid, MAXALLOCSAVE);	/* malloc keeps those */
+	buf = malloc(nbuf, M_TEMP, M_WAITOK);
+	s = malloc(sizeof(Scan), M_TEMP, M_WAITOK);
+	n = 0;
+	nlast = -1;
+	lastp = nil;
 	err = 0;
-	dent = vp->v_data;
-	rw_enter(&dent->lk, RW_WRITE);
-	s = dent->scan;
-	t = mnt->root;
+	gefs_epochstart(fs);
+	rw_enter(&de->lk, RW_WRITE);
 
-	if (uio->uio_rw != UIO_READ)
+	if(nbuf < 2*DIRENT_RECSIZE(2)){
 		err = EINVAL;
-	if(s == nil && uio->uio_offset != 0)
-		err = EINVAL;
-	if(s != nil && uio->uio_offset != 0 && uio->uio_offset != s->offset)
-		err = EINVAL;
-	if(err != 0)
-		goto Out;
-	if(uio->uio_offset == 0){
-		s = malloc(sizeof(Scan), M_TEMP, M_WAITOK | M_ZERO);
-		packdkey(pfx, sizeof(pfx), dent->d.qid.path, nil, 0);
-		gefs_btnewscan(s, pfx, sizeof(pfx));
-		free(dent->scan, M_TEMP, sizeof(Scan));
-		dent->scan = s;
+		goto Unlock;
+	}
+	if(off == 0){
+		n += putdirent(buf + n, gefs_ino(de->d.qid.path), DT_DIR,
+		    ".", 1, 1);
+		off = 1;
+	}
+	if(off == 1){
+		n += putdirent(buf + n,
+		    gefs_ino(de->up == -1 ? de->d.qid.path : de->up),
+		    DT_DIR, "..", 2, 2);
+		off = 2;
 	}
 
-	if(s->donescan){
-		*ap->a_eofflag = 1;
-		goto Out;
+	packdkey(pfx, sizeof(pfx), de->d.qid.path, nil, 0);
+	gefs_btnewscan(s, pfx, sizeof(pfx));
+	s->ra = 1;
+	dc = nil;
+	found = 1;
+	if(off > 2){
+		for(i = 0; de->dcur != nil && i < Ndcur; i++)
+			if(de->dcur[i].cookie == off)
+				dc = &de->dcur[i];
+		if(dc != nil){
+			/* go on after that name, even if it is gone */
+			ek = packdkey(s->kvbuf, sizeof(s->kvbuf),
+			    de->d.qid.path, dc->name, dc->nname);
+			s->kv.k.k = s->kvbuf;
+			s->kv.k.nk = ek - s->kvbuf;
+			s->first = 0;
+		}else
+			found = 0;
 	}
-	if(s->overflow){
-		ns = kv2dirent(&s->kv, buf, sizeof(buf));
-		if(ns <= 0 || ns > uio->uio_resid)
-			goto Out;
-		if ((err = uiomove(buf, ns, uio)) != 0)
-			goto Out;
-		s->overflow = 0;
-	}
-	if((err = gefs_btenter(fs, t, s)) != 0)
-		goto Out;
-	while(uio->uio_resid > 0){
-		if ((ns = gefs_btnext(fs, s, &s->kv, &err)) == -1)
-			break;
-		if(ns == 0){
-			*ap->a_eofflag = 1;
+	err = gefs_btenter(fs, mnt->root, s);
+	while(err == 0){
+		if(gefs_btnext(fs, s, &s->kv, &err) == 0){
+			if(err == 0)
+				*ap->a_eofflag = 1;
 			break;
 		}
-		nd = kv2dirent(&s->kv, buf, sizeof(buf));
-		if(nd <= 0 || nd > uio->uio_resid){
-			s->overflow = 1;
-			break;
+		nname = UNPACK16(s->kv.k.k + Dpfxsz);
+		name = s->kv.k.k + Dpfxsz + 2;
+		c = dircookie(name, nname);
+		if(!found){
+			found = (c == off);
+			continue;
 		}
-		err = uiomove(buf, nd, uio);
-		if(err)
+		reclen = DIRENT_RECSIZE(nname);
+		if(reclen > uio->uio_resid - n)
 			break;
+		if(n + reclen > nbuf){
+			if(lastp != nil){
+				memcpy(last, lastp, nlast);
+				lastp = nil;
+			}
+			if((err = uiomove(buf, n, uio)) != 0)
+				break;
+			n = 0;
+		}
+		lastp = ((struct dirent *)(buf + n))->d_name;
+		nlast = nname;
+		n += putdirent(buf + n, gefs_ino(UNPACK64(s->kv.v.v + 8)),
+		    dirtype(&s->kv), name, nname, c);
+		off = c;
 	}
-	gefs_btexit(fs, s);
-	s->offset = uio->uio_offset;
-Out:
-	rw_exit(&dent->lk);
+	if(lastp != nil)
+		memcpy(last, lastp, nlast);
+	if(s->path != nil)
+		gefs_btexit(fs, s);
+	if(err == 0 && n > 0)
+		err = uiomove(buf, n, uio);
+	if(err == 0){
+		uio->uio_offset = off;
+		if(nlast >= 0)
+			savedcur(de, dc, off, last, nlast);
+	}
+Unlock:
+	rw_exit(&de->lk);
 	gefs_epochend(fs);
+	free(s, M_TEMP, sizeof(Scan));
+	free(buf, M_TEMP, nbuf);
 	return err;
 }
 
@@ -3368,10 +3635,42 @@ gefs_inactive(void *v)
 	Dent *de = vp->v_data;
 	Mount *mnt;
 	Amsg *am;
+	Dvp *dv;
+	int last, inuse;
 
-	/* deleted, and this was the last user: now its data can go */
+	/*
+	 * Deleted, and this was the last user: now its data can go. The
+	 * snapshot may be mounted elsewhere too, with a vnode of its own
+	 * there still in use; then the last vrele() of that one does it.
+	 */
+	last = 0;
 	if(de != NULL && de->gone && de->orphan){
-		de->orphan = 0;
+		rw_enter(&de->vlk, RW_WRITE);
+		last = de->orphan;
+		for(dv = de->vps; dv != NULL; dv = dv->next)
+			if(dv->vp != vp && dv->vp->v_usecount > 0)
+				last = 0;
+		if(last)
+			de->orphan = 0;
+		rw_exit(&de->vlk);
+	}
+	/* nobody reads the directory now: where readers were is no use */
+	if(de != NULL && de->dcur != NULL){
+		rw_enter(&de->vlk, RW_READ);
+		inuse = 0;
+		for(dv = de->vps; dv != NULL; dv = dv->next)
+			if(dv->vp != vp && dv->vp->v_usecount > 0)
+				inuse = 1;
+		rw_exit(&de->vlk);
+		if(!inuse){
+			rw_enter(&de->lk, RW_WRITE);
+			free(de->dcur, M_TEMP, Ndcur*sizeof(Dcur));
+			de->dcur = NULL;
+			de->ndcur = 0;
+			rw_exit(&de->lk);
+		}
+	}
+	if(last){
 		mnt = vp->v_mount->mnt_data;
 		am = emalloc(sizeof(Amsg), 1);
 		atomic_add_int_nv(&mnt->ref, 1);
@@ -3394,17 +3693,26 @@ gefs_reclaim(void *v)
 	struct vnode *vp = ap->a_vp;
 	Dent *dent = vp->v_data;
 	Mount *mnt = vp->v_mount->mnt_data;
+	Dvp *dv, **pdv;
 
 	/* detach from the Dent so the next lookup makes a new vnode */
+	dv = NULL;
 	if(dent != NULL){
 		rw_enter(&dent->vlk, RW_WRITE);
-		if(dent->vp == vp)
-			dent->vp = NULL;
+		for(pdv = &dent->vps; (dv = *pdv) != NULL; pdv = &dv->next){
+			if(dv->vp == vp){
+				*pdv = dv->next;
+				dent->nvp--;
+				break;
+			}
+		}
 		rw_exit(&dent->vlk);
+		free(dv, M_TEMP, sizeof(Dvp));
 	}
 	vp->v_data = NULL;
 	cache_purge(vp);
-	gefs_clunkdent(mnt, dent);
+	if(dent != NULL)
+		gefs_clunkdent(mnt, dent);
 #ifdef FIFO
 	if(vp->v_op == &gefs_fifoops)
 		return fifo_reclaim(v);

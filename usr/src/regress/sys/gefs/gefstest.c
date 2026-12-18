@@ -704,6 +704,130 @@ t_readdir2(void)
 	closedir(b);
 }
 
+/*
+ * telldir() and seekdir(); more readers of one directory than gefs keeps
+ * places for; names made while reading; "." and ".."; d_type and
+ * d_fileno against lstat().
+ */
+static void
+t_seekdir(void)
+{
+	struct mark { long pos; char name[64]; } mark[64];
+	struct dirent *de;
+	struct stat st, sd;
+	char name[64], *seen;
+	DIR *d, *r[10];
+	int i, j, x, n = 3000, nmark = 0, bad = 0, dots = 0, left, half;
+	long pos;
+
+	if ((seen = calloc(10 * n, 1)) == NULL)
+		err(1, "calloc");
+	for (i = 0; i < n; i++) {
+		snprintf(name, sizeof(name), "a_fairly_long_name.%d", i);
+		mkfile(name, 0, 0);
+	}
+	must(mkdir("sub", 0755), "mkdir");
+	must(symlink("nowhere", "link"), "symlink");
+	must(mkfifo("fifo", 0644), "mkfifo");
+	must(stat(".", &sd), "stat .");
+
+	if ((d = opendir(".")) == NULL)
+		err(1, "FAIL: opendir");
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, "..") == 0) {
+			dots++;
+			if (de->d_type != DT_DIR || de->d_fileno == 0)
+				bad++;
+			continue;
+		}
+		if (strcmp(de->d_name, ".") == 0)
+			dots++;
+		if (lstat(de->d_name, &st) == -1 ||
+		    de->d_fileno != st.st_ino ||
+		    de->d_type != IFTODT(st.st_mode)) {
+			if (verbose)
+				printf("%s: d_fileno %llu d_type %d\n",
+				    de->d_name, (unsigned long long)de->d_fileno,
+				    de->d_type);
+			bad++;
+		}
+	}
+	ok(dots == 2, "\".\" and \"..\": %d of them", dots);
+	ok(bad == 0, "d_fileno and d_type: %d wrong", bad);
+	ok(sd.st_ino != 0, "inode number of the directory: %llu",
+	    (unsigned long long)sd.st_ino);
+
+	/* telldir and seekdir */
+	rewinddir(d);
+	for (i = 0; ; i++) {
+		pos = telldir(d);
+		if ((de = readdir(d)) == NULL)
+			break;
+		if (i % 47 == 0 && nmark < 64) {
+			mark[nmark].pos = pos;
+			strlcpy(mark[nmark].name, de->d_name,
+			    sizeof(mark[nmark].name));
+			nmark++;
+		}
+	}
+	for (bad = j = 0; j < 300; j++) {
+		x = rnd(nmark);
+		seekdir(d, mark[x].pos);
+		if ((de = readdir(d)) == NULL ||
+		    strcmp(de->d_name, mark[x].name) != 0)
+			bad++;
+	}
+	ok(bad == 0, "seekdir: %d of 300 wrong", bad);
+	closedir(d);
+
+	/* ten readers, one entry at a time each */
+	for (j = 0; j < 10; j++)
+		if ((r[j] = opendir(".")) == NULL)
+			err(1, "FAIL: opendir");
+	for (left = 10; left > 0; )
+		for (j = 0; j < 10; j++) {
+			if (r[j] == NULL)
+				continue;
+			if ((de = readdir(r[j])) == NULL) {
+				closedir(r[j]);
+				r[j] = NULL;
+				left--;
+			} else if (sscanf(de->d_name, "a_fairly_long_name.%d",
+			    &x) == 1 && x >= 0 && x < n)
+				seen[j * n + x]++;
+		}
+	for (bad = i = 0; i < 10 * n; i++)
+		if (seen[i] != 1)
+			bad++;
+	ok(bad == 0, "ten readers: %d entries missing or repeated", bad);
+
+	/* new names while reading: the old ones still come once */
+	memset(seen, 0, n);
+	if ((d = opendir(".")) == NULL)
+		err(1, "FAIL: opendir");
+	for (half = 0; half < n / 2 && (de = readdir(d)) != NULL; )
+		if (sscanf(de->d_name, "a_fairly_long_name.%d", &x) == 1 &&
+		    x >= 0 && x < n) {
+			seen[x]++;
+			half++;
+		}
+	for (i = 0; i < 500; i++) {
+		snprintf(name, sizeof(name), "new.%d", i);
+		mkfile(name, 0, 0);
+	}
+	while ((de = readdir(d)) != NULL)
+		if (sscanf(de->d_name, "a_fairly_long_name.%d", &x) == 1 &&
+		    x >= 0 && x < n)
+			seen[x]++;
+	closedir(d);
+	for (bad = i = 0; i < n; i++)
+		if (seen[i] != 1)
+			bad++;
+	ok(bad == 0, "names made while reading: %d old ones missing or "
+	    "repeated", bad);
+	free(seen);
+}
+
 /* ---- file contents ---- */
 
 static void
@@ -2343,7 +2467,8 @@ static const struct test {
 	{ "looprace", t_looprace },	{ "link", t_link },
 	{ "namecache", t_namecache },
 	{ "names", t_names },		{ "readdir", t_readdir },
-	{ "readdir2", t_readdir2 },	{ "truncate", t_truncate },
+	{ "readdir2", t_readdir2 },	{ "seekdir", t_seekdir },
+	{ "truncate", t_truncate },
 	{ "staletail", t_staletail },	{ "sparse", t_sparse },
 	{ "unlinked", t_unlinked },	{ "openrace", t_openrace },
 	{ "append", t_append },		{ "blockmap", t_blockmap },

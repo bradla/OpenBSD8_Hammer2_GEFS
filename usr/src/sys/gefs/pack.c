@@ -226,7 +226,7 @@ dir2statbuf(Xdir *d, struct vattr *va)
 	va->va_uid = d->uid;
 	va->va_gid = d->gid;
 	va->va_fsid = 42; 	// TODO
-	va->va_fileid = d->qid.path;
+	va->va_fileid = gefs_ino(d->qid.path);
 	va->va_size = d->length;
 	va->va_blocksize = Blksz;
 	va->va_atime.tv_sec = d->atime/Nsec;
@@ -569,36 +569,6 @@ gefs_unpacksb(Gefs *fi, char *p0, int sz)
 	}
 	assert(fi->narena < 256);	/* should be more than anyone needs */
 	return 0;
-}
-
-int
-kv2dirent(Kvp *kv, char *buf, int nbuf)
-{
-	struct dirent *dp = (struct dirent *)buf;
-	char *name;
-	uvlong qpath;
-	ulong mode;
-	int namlen, reclen;
-
-	unpackstr(kv->k.k + 9, kv->k.k + kv->k.nk, &name);
-	namlen = strlen(name);
-	reclen = DIRENT_RECSIZE(namlen);
-
-	if(reclen > nbuf)
-		return -1;
-
-	qpath = UNPACK64(kv->v.v + 8);   /* after flag[8] */
-	mode = UNPACK32(kv->v.v + 21);   /* after flag[8]+qid.path[8]+vers[4]+type[1] */
-
-	memset(dp, 0, reclen);
-	dp->d_fileno = qpath;
-	dp->d_off = 0;
-	dp->d_reclen = reclen;
-	dp->d_type = (mode & GEFS_DMDIR) ? DT_DIR : DT_REG;
-	dp->d_namlen = namlen;
-	memcpy(dp->d_name, name, namlen + 1);
-
-	return reclen;
 }
 
 int

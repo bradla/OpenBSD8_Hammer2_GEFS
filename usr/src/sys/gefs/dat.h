@@ -12,7 +12,9 @@ typedef struct Chan	Chan;
 typedef struct Conn	Conn;
 typedef struct Cron	Cron;
 typedef struct Dent	Dent;
+typedef struct Dcur	Dcur;
 typedef struct Dmap	Dmap;
+typedef struct Dvp	Dvp;
 typedef struct Wblk	Wblk;
 typedef struct Dlist	Dlist;
 typedef struct Errctx	Errctx;
@@ -50,6 +52,8 @@ enum {
 	Nstale	= 64,			/* see gefs_dropstale() */
 	Nlimbo	= 256,			/* see gefs_epochclean() */
 	Nmapfill = 64,			/* most to look up at once */
+	Ndcur	= 4,			/* places to go on reading a dir */
+	Nscanra	= 32,			/* leaves to read ahead in a scan */
 	Nramin	= 4,			/* blocks to read ahead at first */
 	Nramax	= 64,			/* and at most */
 	Nwbmin	= 256,			/* blocks that may wait for a sync, */
@@ -146,6 +150,7 @@ enum {
 
 enum {
 	Qmagic	= 1ULL << 63,
+	Qrootino = Qmagic - 1,	/* inode number of qid 0: 0 means "no file" */
 	Qdump	= Qmagic,
 	Qctl,
 	Qstatus,
@@ -742,6 +747,22 @@ struct Dmap {
 	Bptr	bp;
 };
 
+/*
+ * Where a reader of a directory is: the offset readdir() gave it (a
+ * cookie made from the name, see dircookie()) and that name.
+ */
+struct Dcur {
+	vlong	cookie;		/* 0: not used */
+	int	nname;
+	char	name[Maxent];
+};
+
+/* A vnode of a Dent: each mount of a snapshot has its own. */
+struct Dvp {
+	Dvp	*next;
+	struct vnode	*vp;	/* vp->v_mount says which mount */
+};
+
 struct Dent {
 	struct rwlock lk;
 	Key	k;
@@ -756,12 +777,13 @@ struct Dent {
 	char	gone;		/* deleted; nlink is 0 */
 	char	orphan;		/* gone, and has a Korph record */
 	char	trunc;
-	/* XXX: sucks, should really be on the fd */
-	Scan	*scan;	/* in progres scan */
+	Dcur	*dcur;	/* where readers of this dir are, see gefs_readdir() */
+	int	ndcur;	/* the next one to use */
 	char	mkbuf[9];	/* Kino key: 1 type byte + 8-byte qid */
 	struct lockf_state *lockf;	/* byte-range locks (fcntl/flock) */
-	struct rwlock	vlk;	/* protects vp */
-	struct vnode	*vp;	/* this file's vnode, or NULL (one per file) */
+	struct rwlock	vlk;	/* protects vps, nvp and orphan's clearing */
+	Dvp	*vps;		/* this file's vnodes, at most one per mount */
+	int	nvp;
 	struct mutex	maplk;	/* protects the next three */
 	Dmap	*map;		/* some of the blocks of the file */
 	int	nmap;
@@ -864,6 +886,7 @@ struct Scan {
 	vlong	offset;	/* last read offset */
 	char	first;
 	char	donescan;
+	char	ra;	/* read the next leaves ahead */
 	char	overflow;
 	char	present;
 	int	ht;

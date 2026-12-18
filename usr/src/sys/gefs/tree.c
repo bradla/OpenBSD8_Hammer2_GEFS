@@ -5,6 +5,7 @@
 #include <sys/mount.h>
 #include <sys/vnode.h>
 #include <sys/malloc.h>
+#include <sys/buf.h>
 
 #include "u.h"
 #include "avl.h"
@@ -79,14 +80,33 @@ gefs_cpkvp(Kvp *dst, Kvp *src, char *buf, int nbuf)
 	dst->v.nv = src->v.nv;
 }
 
+/*
+ * Keys of one directory, or one file, start with the same bytes. The
+ * kernel's memcmp() is a repe cmps, which has a high start-up cost on
+ * every call; compare eight bytes at a time instead.
+ */
 int
 gefs_keycmp(Key *a, Key *b)
 {
-	int c, n;
+	uchar *p, *q;
+	uint64_t x, y;
+	int n;
 
 	n = (a->nk < b->nk) ? a->nk : b->nk;
-	if((c = memcmp(a->k, b->k, n)) != 0)
-		return c < 0 ? -1 : 1;
+	p = (uchar*)a->k;
+	q = (uchar*)b->k;
+	for(; n >= 8; n -= 8, p += 8, q += 8){
+		__builtin_memcpy(&x, p, 8);
+		__builtin_memcpy(&y, q, 8);
+		if(x != y){
+			x = betoh64(x);
+			y = betoh64(y);
+			return x < y ? -1 : 1;
+		}
+	}
+	for(; n > 0; n--, p++, q++)
+		if(*p != *q)
+			return *p < *q ? -1 : 1;
 	if(a->nk < b->nk)
 		return -1;
 	else if(a->nk > b->nk)
@@ -1646,6 +1666,32 @@ Error:
 	return err;
 }
 
+/*
+ * A scan that reads leaf vi of pivot b next: start reading the leaves
+ * after it, unless those are there already.
+ */
+static void
+scanra(Gefs *fs, Blk *b, int vi)
+{
+	int j, last;
+	Bptr bp;
+	Kvp kv;
+
+	last = MIN(vi + Nscanra, b->nval - 1);
+	j = MIN(vi + Nscanra/2, last);
+	if(j <= vi)
+		return;
+	getval(b, j, &kv);
+	bp = unpackbp(kv.v.v, kv.v.nv);
+	if(incore(fs->dev, bp.addr/DEV_BSIZE) != NULL)
+		return;
+	for(j = vi + 1; j <= last; j++){
+		getval(b, j, &kv);
+		bp = unpackbp(kv.v.v, kv.v.nv);
+		gefs_prefetch(fs, bp.addr);
+	}
+}
+
 void
 gefs_btnewscan(Scan *s, char *pfx, int npfx)
 {
@@ -1700,6 +1746,8 @@ gefs_btenter(Gefs *fs, Tree *t, Scan *s)
 				}
 			}
 			bp = unpackbp(v.v.v, v.v.nv);
+			if(s->ra && i+1 == s->ht-1)
+				scanra(fs, b, p[i].vi);
 			if((b = gefs_getblk(fs, bp, 0, &err)) == NULL)
 				return err;
 			p[i+1].b = b;
@@ -1718,6 +1766,7 @@ gefs_btnext(Gefs *fs, Scan *s, Kvp *r, int *err)
 	Msg m, n;
 	Bptr bp;
 	Kvp kv;
+	Key pk;
 
 Again:
 	p = s->path;
@@ -1748,6 +1797,8 @@ Again:
 		for(i = start; i < h; i++){
 			getval(p[i-1].b, p[i-1].vi, &kv);
 			bp = unpackbp(kv.v.v, kv.v.nv);
+			if(s->ra && i == h-1)
+				scanra(fs, p[i-1].b, p[i-1].vi);
 			if((p[i].b = gefs_getblk(fs, bp, 0, err)) == nil)
 				return 0;
 		}
@@ -1769,7 +1820,9 @@ Again:
 			m = n;
 		}
 	}
-	if(m.p.k.nk < s->pfx.nk || memcmp(m.p.k.k, s->pfx.k, s->pfx.nk) != 0){
+	pk.k = m.p.k.k;
+	pk.nk = MIN(m.p.k.nk, s->pfx.nk);
+	if(pk.nk < s->pfx.nk || gefs_keycmp(&pk, &s->pfx) != 0){
 		s->donescan = 1;
 		return 0;
 	}

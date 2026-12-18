@@ -183,6 +183,26 @@ gefs_root(struct mount *mp, struct vnode **vpp)
 char gefs_rootsnap[64] = "main";
 
 /*
+ * Would mp go over the root directory of snapshot aname of fs, that is
+ * on top of a mount of the same snapshot?  It would only hide it, and
+ * once (when all mounts of a snapshot shared their vnodes) it hung the
+ * kernel at the next lookup.  ffs refuses a second mount of a disk with
+ * EBUSY; gefs allows the same snapshot in other places, just not there.
+ */
+static int
+gefs_coversroot(struct mount *mp, Gefs *fs, const char *aname)
+{
+	struct vnode *vp = mp->mnt_vnodecovered;
+	Mount *mnt;
+
+	if(vp == NULL || vp->v_op != &gefs_vops || !(vp->v_flag & VROOT))
+		return 0;
+	/* sys_mount() keeps that mount busy and vp locked */
+	mnt = vp->v_mount->mnt_data;
+	return mnt->fs == fs && strcmp(mnt->name, aname) == 0;
+}
+
+/*
  * Attach snapshot aname of the file system on devvp to mp, loading
  * the file system first if no other mount has done so.
  *
@@ -213,6 +233,8 @@ gefs_mountfs(struct mount *mp, struct vnode *devvp, const char *fspec,
 	if(fs != NULL){
 		/* already loaded by another mount: just attach the snapshot */
 		rw_exit(&loadlk);
+		if(gefs_coversroot(mp, fs, aname))
+			return EBUSY;
 		if((mnt = gefs_getmount(fs, aname)) == nil)
 			return ENOENT;
 		vrele(devvp);

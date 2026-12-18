@@ -107,6 +107,7 @@ void	gefs_setflag(Blk *b, int, int);
 char*	estrdup(char*);
 
 int	gefs_keycmp(Key *, Key *);
+#define gefs_ino(qpath)	((qpath) == 0 ? Qrootino : (uvlong)(qpath))
 void	gefs_cpkey(Key*, Key*, char*, int);
 void	gefs_cpkvp(Kvp*, Kvp*, char*, int);
 
@@ -163,7 +164,6 @@ void	kv2dlist(Kvp*, Dlist*);
 void	kv2link(Kvp*, vlong*, vlong*);
 void	kv2qid(Kvp*, Qid*);
 void	kv2statbuf(Kvp*, struct vattr*);
-int	kv2dirent(Kvp*, char*, int);
 
 char*	packarena(char*, int, Arena*);
 char*	packbp(char*, int, Bptr*);
@@ -208,6 +208,7 @@ int	gefs_d2v(int);
 int	gefs_va2mode(int);
 int	gefs_dent2vp(struct mount*, Mount*, Dent*, struct vnode**);
 void	gefs_devinit(struct vnode**, Dent*);
+void	gefs_eachvp(Dent*, struct vnode*, void (*)(struct vnode*, void*), void*);
 int	gefs_d2m(int);
 
 /* fuzzing and testing */

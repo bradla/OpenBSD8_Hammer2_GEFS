@@ -277,6 +277,10 @@ rootdir)
 	done
 	[ "$(cd $MNT/d1/.. && pwd)" = $MNT ] || fail "pwd"
 	[ "$(stat -f %i $MNT/d1/..)" = "$(stat -f %i $MNT)" ] || fail ".."
+	[ "$(stat -f %i $MNT)" != 0 ] || fail "inode number 0"
+	# readdir() leaves out entries with inode number 0
+	[ "$(ls -fa $MNT | grep -c '^\.\.*$')" = 2 ] ||
+	    fail "\".\" and \"..\": $(ls -fa $MNT | grep '^\.')"
 	;;
 extract)
 	# An installer or pkg_add extracts archives over directories that
@@ -399,6 +403,129 @@ snapshot)
 	domount work
 	t treecheck || fail "the fork after delsnap"
 	[ "$(cat $MNT/fork)" = fork ] || fail "file in the fork"
+	;;
+mounttwice)
+	# a second mount of the same snapshot on top of the first is EBUSY,
+	# like ffs; a regression hangs the kernel at the next lookup
+	[ $FS = hammer2 ] && { echo "not for hammer2, skipped"; exit 0; }
+	setup 512
+	echo one >$MNT/one || fail "write"
+	case $FS in
+	gefs)	mount_gefs /dev/$dev $MNT main ;;
+	ffs)	mount -t ffs /dev/$dev $MNT ;;
+	esac 2>/dev/null && fail "mounted twice on $MNT"  # cleanup hangs here
+	[ "$(cat $MNT/one)" = one ] || fail "after the second mount"
+	[ $FS = gefs ] || { check; echo "$1: passed"; exit 0; }
+	# the same snapshot elsewhere is fine, but not twice there either
+	mkdir -p $MNT.snap || exit 1
+	mount_gefs /dev/$dev $MNT.snap main || fail "mount at $MNT.snap"
+	[ "$(cat $MNT.snap/one)" = one ] || fail "file at $MNT.snap"
+	mount_gefs /dev/$dev $MNT.snap main 2>/dev/null &&
+	    fail "mounted twice on $MNT.snap"
+	mount_gefs /dev/$dev $MNT main 2>/dev/null &&
+	    fail "mounted twice on $MNT, with another mount around"
+	doumount
+	[ "$(cat $MNT.snap/one)" = one ] || fail "at $MNT.snap after umount"
+	umount $MNT.snap || fail "umount $MNT.snap"
+	rmdir $MNT.snap
+	domount
+	[ "$(cat $MNT/one)" = one ] || fail "after remount"
+	;;
+snapmounted)
+	# a snapshot of a mounted snapshot, mounted right away, keeps what
+	# was there when it was taken, also after the next sync
+	[ $FS = gefs ] || { echo "only for gefs, skipped"; exit 0; }
+	setup 512
+	B=$MNT.snap
+	mkdir -p $B || exit 1
+	echo old >$MNT/a || fail "write"
+	sync
+	look() {	# what is in it, which one
+		[ "$(cat $B/a)" = old ] || fail "$2: a is $(cat $B/a)"
+		[ -e $B/b ] && fail "$2: has b"
+		[ "$(ls $B | tr '\n' ' ')" = "$1" ] ||
+		    fail "$2: has $(ls $B | tr '\n' ' ')"
+	}
+	(cd $MNT && gefs snap main clean) || fail "snap clean"
+	mount_gefs /dev/$dev $B clean || fail "mount clean"
+	echo new >$MNT/a; echo b >$MNT/b; echo c >$MNT/c
+	look "a " "clean, right away"
+	sync; look "a " "clean, after sync"
+	umount $B
+	rm $MNT/b; echo old >$MNT/a; echo d >$MNT/d	# not synced
+	(cd $MNT && gefs snap main dirty) || fail "snap dirty"
+	mount_gefs /dev/$dev $B dirty || fail "mount dirty"
+	echo newer >$MNT/a; echo b >$MNT/b; rm $MNT/d
+	look "a c d " "dirty, right away"
+	sync; look "a c d " "dirty, after sync"
+	umount $B; mount_gefs /dev/$dev $B clean || fail "mount clean again"
+	look "a " "clean, mounted again"
+	umount $B
+	[ "$(cat $MNT/a)" = newer ] || fail "main has a = $(cat $MNT/a)"
+	[ "$(ls $MNT | tr '\n' ' ')" = "a b c " ] || fail "main has $(ls $MNT)"
+	(cd $MNT && gefs delsnap clean && gefs delsnap dirty) ||
+	    fail "delsnap"
+	rmdir $B
+	;;
+mountboth)
+	# the same snapshot in two places: each is a mount of its own
+	# (umount, df), and what is done in one shows in the other
+	[ $FS = gefs ] || { echo "only for gefs, skipped"; exit 0; }
+	setup 512
+	B=$MNT.snap
+	mkdir -p $B || exit 1
+	echo one >$MNT/one || fail "write"
+	mount_gefs /dev/$dev $B main || fail "mount at $B"
+	on() { df -P "$1" | awk 'NR == 2 { print $6 }'; }
+	[ "$(on $B/one)" = $B ] || fail "df $B/one says $(on $B/one)"
+	[ "$(on $MNT/one)" = $MNT ] || fail "df $MNT/one says $(on $MNT/one)"
+	# names: what one mount had in its name cache must not stay there
+	[ "$(cat $B/one)" = one ] || fail "file at $B"
+	[ -e $B/new ] && fail "$B/new before"
+	echo new >$MNT/new || fail "write new"
+	[ "$(cat $B/new 2>&1)" = new ] || fail "$B/new is not there"
+	mv $MNT/one $MNT/two || fail "mv"
+	[ -e $B/one ] && fail "$B/one after the mv"
+	[ "$(cat $B/two 2>&1)" = one ] || fail "$B/two after the mv"
+	mkdir $B/d && touch $B/d/f || fail "mkdir in $B"
+	ls $MNT/d >/dev/null; rm -r $B/d || fail "rm -r in $B"
+	[ -e $MNT/d ] && fail "$MNT/d after rm -r in $B"
+	echo more >>$B/two || fail "append at $B"
+	[ "$(cat $MNT/two)" = "$(printf 'one\nmore')" ] ||
+	    fail "$MNT/two: $(cat $MNT/two)"
+	# a file deleted in one place stays whole while open in the other
+	dd if=/dev/urandom of=$MNT/big bs=64k count=40 2>/dev/null
+	sum=$(cksum <$MNT/big)
+	exec 4<$B/big
+	rm $MNT/big || fail "rm big"
+	cat $MNT/two >/dev/null; sync; sleep 2
+	[ "$(cksum <&4)" = "$sum" ] || fail "deleted file open at $B changed"
+	exec 4<&-
+	# unmount the second one while the first is in use: only it goes
+	exec 3<$MNT/two
+	umount $B || fail "umount $B, with $MNT in use"
+	mount | grep -q " on $B " && fail "$B is still mounted"
+	mount | grep -q " on $MNT " || fail "umount $B unmounted $MNT"
+	[ "$(cat <&3)" = "$(printf 'one\nmore')" ] || fail "open file at $MNT"
+	[ "$(cat $MNT/new)" = new ] || fail "$MNT after umount $B"
+	exec 3<&-
+	# and the first while the second is in use
+	mount_gefs /dev/$dev $B main || fail "mount at $B again"
+	ls $MNT $B >/dev/null
+	exec 3<$B/new
+	doumount
+	mount | grep -q " on $MNT " && fail "$MNT is still mounted"
+	mount | grep -q " on $B " || fail "umount $MNT unmounted $B"
+	[ "$(cat <&3)" = new ] || fail "open file at $B"
+	[ "$(cat $B/two)" = "$(printf 'one\nmore')" ] ||
+	    fail "$B after umount $MNT"
+	echo last >$B/last || fail "write at $B"
+	exec 3<&-
+	umount $B || fail "umount $B"
+	rmdir $B
+	domount
+	[ "$(cat $MNT/last)" = last ] || fail "$MNT/last"
+	[ -e $MNT/big ] && fail "big is back"
 	;;
 "")
 	echo "usage: gefstest.sh test" >&2; exit 2

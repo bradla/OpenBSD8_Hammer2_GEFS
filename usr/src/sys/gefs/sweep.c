@@ -143,6 +143,14 @@ gefs_syncfs(Gefs *fs)
 	 * changed and written again.
 	 */
 	if(fs->nwb > Nwbatch || bcstats.numdirtypages > atop(4*MiB)){
+		/* not all at once, and no more rounds than it needs now */
+		for(i = fs->nwb / (4*Nwbatch); i > 0; i--){
+			rw_enter(&fs->mutlk, RW_WRITE);
+			if(fs->nwb > 4*Nwbatch)
+				gefs_wbflushall(fs, fs->nwb - 4*Nwbatch);
+			rw_exit(&fs->mutlk);
+			gefs_epochclean(fs);
+		}
 		rw_enter(&fs->mutlk, RW_WRITE);
 		gefs_wbflushall(fs, 0);
 		rw_exit(&fs->mutlk);

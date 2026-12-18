@@ -14,8 +14,9 @@
  * works out what they should be and compares, so that it can be used
  * after a remount, or on a copy of the disk.
  */
-#include <sys/types.h>
+#include <sys/param.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -2094,6 +2095,243 @@ t_readaheadcheck(void)
 	ok(bad == 0, "%d processes failed", bad);
 }
 
+/*
+ * Overwrite parts of a file at random, while others read it. Each sector says
+ * which one it is and how often it was written, so that it can be checked
+ * without knowing more; what round of the test wrote it last follows from the
+ * seed. count is the round: the first makes the file.
+ */
+#define RWSECT	512
+#define RWFILE	(3000 * 32)		/* sectors in the file: 3000 blocks */
+#define RWHOT	(40 * 32)		/* half of it happens in these */
+#define RWOPS	4000
+
+struct rwsect {
+	uint32_t	no, ver, fill[RWSECT / 4 - 3], sum;
+};
+
+static uint32_t	rwver[RWFILE];
+static struct rwsect rwbuf[256];
+
+static uint32_t
+rwsum(const struct rwsect *s)
+{
+	const uint32_t *p = (const uint32_t *)s;
+	uint32_t h = 2166136261U;
+	size_t i;
+
+	for (i = 0; i < RWSECT / 4 - 1; i++)
+		h = (h ^ p[i]) * 16777619;
+	return h;
+}
+
+static void
+rwmake(struct rwsect *s, uint32_t no, uint32_t ver)
+{
+	size_t i;
+
+	s->no = no;
+	s->ver = ver;
+	for (i = 0; i < sizeof(s->fill) / sizeof(s->fill[0]); i++)
+		s->fill[i] = (no * 31 + ver) * 2654435761U + i;
+	s->sum = rwsum(s);
+}
+
+static void
+rwgood(const struct rwsect *s, int no, const char *what)
+{
+	if (s->no != (uint32_t)no || s->sum != rwsum(s))
+		errx(1, "FAIL: %s: sector %d: is %u, version %u, sum %s", what,
+		    no, s->no, s->ver, s->sum == rwsum(s) ? "good" : "bad");
+}
+
+/* until killed */
+static void
+rwreader(int me)
+{
+	static struct rwsect b[256];
+	int i, at, n, fd = must(open("data", O_RDONLY), "data");
+	ssize_t r;
+
+	srnd(seed * 100 + me);
+	for (;;) {
+		n = rnd(4) == 0 ? 256 : 1 + rnd(40);
+		at = rnd((rnd(2) ? RWHOT : RWFILE) - n + 1);
+		r = must(pread(fd, b, n * RWSECT, (off_t)at * RWSECT), "pread");
+		if (r != n * RWSECT)
+			errx(1, "FAIL: reader: %zd at %d", r, at);
+		for (i = 0; i < n; i++)
+			rwgood(&b[i], at + i, "reader");
+	}
+}
+
+/* what is in the file has to be version rwver[] */
+static void
+rwcheck(int fd, int at, int n, const char *what)
+{
+	static struct rwsect b[256];
+	int i;
+	ssize_t r;
+
+	r = must(pread(fd, b, n * RWSECT, (off_t)at * RWSECT), "pread");
+	if (r != n * RWSECT)
+		errx(1, "FAIL: %s: read %zd at %d", what, r, at);
+	for (i = 0; i < n; i++) {
+		rwgood(&b[i], at + i, what);
+		if (b[i].ver != rwver[at + i])
+			errx(1, "FAIL: %s: sector %d: version %u, expected %u",
+			    what, at + i, b[i].ver, rwver[at + i]);
+	}
+}
+
+/*
+ * A write of which the end can't be read: each sector is old or new. (ffs may
+ * leave zeros, so that is not tested.)
+ */
+static void
+rwhalf(int fd, char *edge, int at, uint32_t ver)
+{
+	static struct rwsect b[64], old[64];
+	int i, good = 8 * rnd(4), n = 32;
+	struct stat sb;
+
+	if (rnd(2))
+		at &= ~31;			/* all of a block */
+	if (at > RWFILE - n)
+		at = RWFILE - n;
+	must(pread(fd, old, sizeof(old[0]) * n, (off_t)at * RWSECT), "pread");
+	for (i = 0; i < good; i++)
+		rwmake(&b[i], at + i, ver);
+	memcpy(edge - good * RWSECT, b, good * RWSECT);
+	fails(pwrite(fd, edge - good * RWSECT, n * RWSECT,
+	    (off_t)at * RWSECT), EFAULT, "pwrite");
+	must(pread(fd, b, sizeof(b[0]) * n, (off_t)at * RWSECT), "pread");
+	for (i = 0; i < n; i++) {
+		rwgood(&b[i], at + i, "half a write");
+		if (b[i].ver != old[i].ver && (i >= good || b[i].ver != ver))
+			errx(1, "FAIL: half a write: sector %d: version %u, "
+			    "was %u", at + i, b[i].ver, old[i].ver);
+		rwver[at + i] = b[i].ver;
+	}
+	must(fstat(fd, &sb), "fstat");
+	if (sb.st_size != (off_t)RWFILE * RWSECT)
+		errx(1, "FAIL: half a write: size %lld", (long long)sb.st_size);
+}
+
+/* Round r, or only what it leaves behind. */
+static void
+rwround(int r, int fd, char *edge)
+{
+	int i, j, n, at, k, size;
+	uint32_t ver;
+
+	if (r == 1) {
+		for (at = 0; at < RWFILE; at += 64) {
+			for (j = 0; j < 64; j++)
+				rwmake(&rwbuf[j], at + j, 1);
+			if (fd != -1)
+				xwrite(fd, rwbuf, 64 * RWSECT,
+				    (off_t)at * RWSECT);
+		}
+		for (j = 0; j < RWFILE; j++)
+			rwver[j] = 1;
+		return;
+	}
+	srnd(seed * 1000 + r);
+	for (i = 0; i < RWOPS; i++) {
+		ver = r * RWOPS + i;
+		k = rnd(100);
+		size = rnd(2) ? RWHOT : RWFILE;
+		if (k < 55)
+			n = 8, at = rnd(size / 8) * 8;	/* a page */
+		else if (k < 75)
+			n = 32, at = rnd(size / 32) * 32;	/* a block */
+		else if (k < 80)
+			n = 256, at = rnd(size - 255);
+		else
+			n = 1 + rnd(70), at = rnd(size - 70);
+		for (j = 0; j < n; j++)
+			rwver[at + j] = ver;
+		if (fd == -1)
+			continue;
+		for (j = 0; j < n; j++)
+			rwmake(&rwbuf[j], at + j, ver);
+		xwrite(fd, rwbuf, n * RWSECT, (off_t)at * RWSECT);
+		if (i % 16 == 0)
+			rwcheck(fd, at, n, "just written");
+		if (i % 64 == 1) {
+			at = (i * 7) % (RWFILE - 256);
+			rwcheck(fd, at, 256, "round");
+		}
+		/* without this, more and more blocks wait for a sync */
+		if (r % 2 == 1 && i % 700 == 699)
+			must(fsync(fd), "fsync");
+		if (edge != NULL && i % 100 == 99) {
+			uint32_t save[64], rng = rngstate;
+			int o = (i * 13) % ((i % 200 == 99 ? RWHOT : RWFILE) -
+			    64) & ~31;
+
+			/* this leaves the file as it was, for the others */
+			memcpy(save, &rwver[o], sizeof(save));
+			rwhalf(fd, edge, o + i % 32, ver);
+			memcpy(&rwver[o], save, sizeof(save));
+			for (j = 0; j < 64; j++)
+				rwmake(&rwbuf[j], o + j, save[j]);
+			xwrite(fd, rwbuf, sizeof(save) / 4 * RWSECT,
+			    (off_t)o * RWSECT);
+			rngstate = rng;
+		}
+	}
+}
+
+static void
+t_randwrite(void)
+{
+	char *m;
+	pid_t pid[3];
+	struct statfs sf;
+	int i, st, fd, pg = getpagesize();
+
+	if (count < 1)
+		count = 1;
+	for (i = 1; i < count; i++)
+		rwround(i, -1, NULL);
+	fd = must(open("data", O_RDWR | (count == 1 ? O_CREAT : 0), 0644),
+	    "data");
+	if (count == 1) {
+		rwround(1, fd, NULL);
+		rwcheck(fd, 0, 256, "new file");
+		return;
+	}
+	m = mmap(NULL, 5 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+	    -1, 0);
+	if (m == MAP_FAILED || mprotect(m + 4 * pg, pg, PROT_NONE) == -1)
+		err(1, "mmap");
+	for (i = 0; i < 3; i++)
+		if ((pid[i] = must(fork(), "fork")) == 0)
+			rwreader(i);
+	must(fstatfs(fd, &sf), "fstatfs");
+	rwround(count, fd, strcmp(sf.f_fstypename, "ffs") ? m + 4 * pg : NULL);
+	for (i = 0; i < 3; i++) {
+		ok(waitpid(pid[i], &st, WNOHANG) == 0, "a reader failed");
+		kill(pid[i], SIGKILL);
+		waitpid(pid[i], &st, 0);
+	}
+	for (i = 0; i < RWFILE; i += 128)
+		rwcheck(fd, i, 128, "at the end");
+}
+
+static void
+t_randwritecheck(void)
+{
+	int i, fd = must(open("data", O_RDONLY), "data");
+
+	for (i = 1; i <= count; i++)
+		rwround(i, -1, NULL);
+	for (i = 0; i < RWFILE; i += 128)
+		rwcheck(fd, i, 128, "check");
+}
+
 /* ---- main ---- */
 
 static const struct test {
@@ -2117,6 +2355,7 @@ static const struct test {
 	{ "treecheck", t_treecheck },	{ "parallel", t_parallel },
 	{ "fsync", t_fsync },		{ "enospc", t_enospc },
 	{ "readahead", t_readahead },	{ "readaheadcheck", t_readaheadcheck },
+	{ "randwrite", t_randwrite },	{ "randwritecheck", t_randwritecheck },
 	{ NULL, NULL }
 };
 
@@ -2176,10 +2415,11 @@ main(int argc, char *argv[])
 	snprintf(dir, sizeof(dir), "%s/t_%s", argv[1],
 	    t->fn == t_treecheck ? "tree" :
 	    t->fn == t_smallcheck ? "small" :
-	    t->fn == t_readaheadcheck ? "readahead" : t->name);
+	    t->fn == t_readaheadcheck ? "readahead" :
+	    t->fn == t_randwritecheck ? "randwrite" : t->name);
 	if (t->fn != t_treecheck && t->fn != t_smallcheck &&
-	    t->fn != t_readaheadcheck &&
-	    mkdir(dir, 0755) == -1)
+	    t->fn != t_readaheadcheck && t->fn != t_randwritecheck &&
+	    mkdir(dir, 0755) == -1 && (t->fn != t_randwrite || count < 2))
 		err(1, "FAIL: mkdir %s", dir);
 
 	setvbuf(stdout, NULL, _IOLBF, 0);

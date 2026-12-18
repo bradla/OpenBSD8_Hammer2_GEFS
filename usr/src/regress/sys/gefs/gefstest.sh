@@ -60,6 +60,7 @@ doumount() { umount $MNT || fail "umount $MNT"; }
 
 cleanup() {
 	cd /
+	umount $MNT.snap 2>/dev/null && rmdir $MNT.snap
 	umount $MNT 2>/dev/null || umount -f $MNT 2>/dev/null
 	for v in $vnds; do vnconfig -u $v; done
 	rm -f $IMG $IMG.copy check.out
@@ -331,6 +332,46 @@ readonly)
 	[ "$(cat $MNT/f)" = data ] || fail "read"
 	mount -u -o rw $MNT || fail "mount -u -o rw"
 	echo x >$MNT/g || fail "write after mount -u -o rw"
+	;;
+randwrite)
+	# overwrite parts of a file at random, also while a snapshot that has
+	# the old blocks is read; rw N is round N, rwcheck N what it leaves
+	rw() { $GEFSTEST -s $SEED -n $1 randwrite $MNT; }
+	rwcheck() {
+		$GEFSTEST -s $SEED -n $1 randwritecheck ${2:-$MNT} ||
+		    fail "round $1, ${3:-live}"
+	}
+	setup 512
+	for i in 1 2 3; do rw $i || exit 1; done
+	if [ $FS = gefs ]; then
+		(cd $MNT && gefs snap main s3) || fail "snap"
+		rw 4 || exit 1
+		mkdir -p $MNT.snap
+		mount_gefs /dev/$dev $MNT.snap s3 || fail "mount the snapshot"
+		# the snapshot is read all the time while round 5 and 6 write
+		(while [ -e $MNT.snap/t_randwrite/data -a ! -e $IMG.stop ]; do
+			$GEFSTEST -s $SEED -n 3 randwritecheck $MNT.snap ||
+			    touch $IMG.bad
+		done) &
+		rw 5 && rw 6
+		st=$?
+		touch $IMG.stop; wait; rm -f $IMG.stop
+		[ -e $IMG.bad ] && { rm -f $IMG.bad; st=1; }
+		[ $st = 0 ] || { umount $MNT.snap; fail "with a snapshot"; }
+		rwcheck 3 $MNT.snap "snapshot"
+		umount $MNT.snap || fail "umount the snapshot"
+		rmdir $MNT.snap
+		doumount; domount s3
+		rwcheck 3 $MNT "snapshot after remount"
+		doumount; domount
+		rwcheck 6 $MNT "after remount"
+		(cd $MNT && gefs delsnap s3) || fail "delsnap"
+	else
+		for i in 4 5 6; do rw $i || exit 1; done
+	fi
+	rw 7 || exit 1
+	doumount; domount
+	rwcheck 7 $MNT "after the second remount"
 	;;
 snapshot)
 	[ $FS = gefs ] || { echo "only for gefs, skipped"; exit 0; }

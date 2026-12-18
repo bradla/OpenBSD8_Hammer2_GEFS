@@ -19,6 +19,8 @@
 #include <sys/dkio.h>
 #include <sys/stdint.h>
 
+#include <uvm/uvm.h>
+
 #include "u.h"
 #include "avl.h"
 
@@ -1093,6 +1095,92 @@ gefs_newdblk(Gefs *fs, Tree *t, vlong hint, int seq)
 	return b;
 }
 
+/* Is it in the buffer cache, and free to take? */
+int
+gefs_inmem(Gefs *fs, vlong addr)
+{
+	struct buf *buf;
+
+	buf = incore(fs->dev, addr/DEV_BSIZE);
+	return buf != NULL && !ISSET(buf->b_flags, B_BUSY);
+}
+
+/*
+ * May gefs_moveblk() take the buffer of b? Not if somebody else looks at it,
+ * and not if it was not written yet. Even if no snapshot has the old block, a
+ * leaf may still point to it when the next sync comes, with the change that
+ * replaces it on its way there; and all that the tree on the disk points to
+ * should be good.
+ */
+static int
+canmove(Blk *b)
+{
+	return atomic_load_int(&b->ref) == 1 && b->type == Tdat &&
+	    gefs_checkflag(b, Bpin, Bdirty|Bstatic|Blimbo|Bfreed) &&
+	    !ISSET(b->b->b_flags, B_DELWRI);
+}
+
+/*
+ * Replace a block of file data, which the caller is about to change: the
+ * same as gefs_newdblk() and a copy, but b itself becomes the new block, and
+ * keeps its buffer and what is in it. The old block has no buffer after that;
+ * who still wants it reads it from the disk. A second buffer would cost more
+ * than all the rest, because the kernel has fewer places to map buffers than
+ * it has buffers: each one that comes in throws another out, and that
+ * interrupts all CPUs.
+ *
+ * The caller holds the lock of the file for writing, and has to keep the new
+ * block in place of the old one, even if the change fails.
+ * Returns 0 if that can't be done; b is as it was then.
+ */
+int
+gefs_moveblk(Gefs *fs, Tree *t, Blk *b, vlong hint, int seq)
+{
+	struct buf *buf;
+	uint32_t h;
+	Blk **pp;
+	vlong bp;
+	int s;
+
+	if(!canmove(b))
+		return 0;
+	if((bp = gefs_blkalloc(fs, Tdat, hint, seq)) == -1)
+		return 0;
+	/* gefs_keepbuf() may have left one there */
+	while(incore(fs->dev, bp/DEV_BSIZE) != NULL)
+		gefs_invalbuf(fs, bp, 0);
+
+	/* with this lock, nobody can find it and begin to use it */
+	rw_enter(&fs->bpinlk, RW_WRITE);
+	if(!canmove(b)){
+		rw_exit(&fs->bpinlk);
+		gefs_blkdealloc(fs, bp);
+		return 0;
+	}
+	h = gefs_ihash(b->bp.addr) % nelem(fs->bpin);
+	for(pp = &fs->bpin[h]; *pp != b; pp = &(*pp)->cnext)
+		;
+	*pp = b->cnext;
+	gefs_setflag(b, 0, Bpin|Bfinal);
+
+	buf = b->b;
+	s = splbio();
+	RBT_REMOVE(buf_rb_bufs, &fs->dev->v_bufs_tree, buf);
+	buf->b_lblkno = buf->b_blkno = bp/DEV_BSIZE;
+	if(RBT_INSERT(buf_rb_bufs, &fs->dev->v_bufs_tree, buf) != NULL)
+		panic("gefs: two buffers for %llx", bp);
+	/* who waits for the old block has to look again */
+	if(ISSET(buf->b_flags, B_WANTED)){
+		CLR(buf->b_flags, B_WANTED);
+		wakeup(buf);
+	}
+	splx(s);
+	gefs_initblk(b, bp, t->memgen, Tdat);
+	rw_exit(&fs->bpinlk);
+	gefs_pin(fs, b);
+	return 1;
+}
+
 Blk*
 gefs_newblk(Gefs *fs, Tree *t, int ty)
 {
@@ -1423,8 +1511,17 @@ gefs_epochend(Gefs *fs)
 		wakeup(&fs->epoch);
 }
 
-int
-gefs_epochclean(Gefs *fs)
+/*
+ * Free what was replaced, as far as no reader can still be looking at it.
+ * Until then a block of the tree keeps its buffer, and the kernel can only map
+ * so many: if too much piles up, wait for the readers, or they will find no
+ * buffer to finish with. That goes for everybody who makes more of it, also
+ * while somebody else is in here. Returns 0 if nothing was done.
+ *
+ * The caller holds no lock that a reader may need, or says not to wait.
+ */
+static int
+epochclean(Gefs *fs, int wait)
 {
 	ulong c, e, ge;
 	int delay;
@@ -1433,15 +1530,18 @@ gefs_epochclean(Gefs *fs)
 	Blk *b;
 	Bfree *f;
 
-	if(rw_enter(&fs->epochlk, RW_WRITE|RW_NOSLEEP) != 0)
-		return 0;
+	while(rw_enter(&fs->epochlk, RW_WRITE|RW_NOSLEEP) != 0){
+		if(!wait || atomic_load_int(&fs->nlimbo) < Nlimbo)
+			return 0;
+		tsleep_nsec(&fs->epoch, PWAIT, "gefslimbo", MSEC_TO_NSEC(1));
+	}
 	delay = 0;
 Again:
 	c = atomic_load_int(&fs->nlimbo);
 	e = atomic_load_int(&fs->epoch);
 	ge = e & Emask;
 	if((e & ~Emask) != 0){
-		if(c < 128 /*fs->cmax/4*/){
+		if(!wait || c < Nlimbo/2){
 			rw_exit(&fs->epochlk);
 			return 0;
 		}
@@ -1497,6 +1597,13 @@ Again:
 	return 1;
 }
 
+int
+gefs_epochclean(Gefs *fs)
+{
+	/* a reader may be waiting for the memory that this one makes free */
+	return epochclean(fs, curproc != uvm.pagedaemon_proc);
+}
+
 /*
  * For a sync that is about to store which blocks are free: free what still
  * waits for that. What is missed stays in use on the disk until the next
@@ -1513,7 +1620,7 @@ gefs_epochdrain(Gefs *fs)
 		/* to free a snapshot takes more than one round */
 		for(n = 0; n < 8 && atomic_load_int(&fs->nlimbo) != 0; n++)
 			if((atomic_load_int(&fs->epoch) & ~Emask) != 0 ||
-			    !gefs_epochclean(fs))
+			    !epochclean(fs, 0))
 				break;
 		if(atomic_load_int(&fs->nlimbo) == 0)
 			break;

@@ -48,10 +48,12 @@ enum {
 	Nmapmax	= 1024,			/* most blocks a Dent remembers */
 	Nkeepbuf = 1024,		/* freed blocks whose buffer we keep */
 	Nstale	= 64,			/* see gefs_dropstale() */
+	Nlimbo	= 256,			/* see gefs_epochclean() */
 	Nmapfill = 64,			/* most to look up at once */
 	Nramin	= 4,			/* blocks to read ahead at first */
 	Nramax	= 64,			/* and at most */
-	Nwbmax	= 256,			/* most blocks that wait for a sync */
+	Nwbmin	= 256,			/* blocks that may wait for a sync, */
+	Nwbmax	= 4096,			/* depending on memory: gefs_wbmax() */
 	Nwbatch	= 32,			/* put into the tree at once */
 	Ndtab	= 1024,			/* number of dir tab entries */
 	Max9p	= 32*KiB,		/* biggest message size we're willing to negotiate */
@@ -665,7 +667,7 @@ struct Gefs {
 
 	/* dirty is not a lock */
 	struct rwlock	bpinlk;
-	Blk		*bpin[128];
+	Blk		*bpin[512];
 
 	/* addresses of freed blocks whose buffers are kept: gefs_keepbuf() */
 	vlong		keep[Nkeepbuf];
@@ -775,6 +777,7 @@ struct Dent {
 	struct Wbtree	wblk;	/* blocks; protected by lk */
 	char	wstat;		/* size, mode, mtime; protected by lk */
 	char	wqueued;	/* on fs->wbq, which holds a reference */
+	vlong	wnext;		/* next one for gefs_wbflush() */
 	Mount	*wmnt;
 	TAILQ_ENTRY(Dent) wbent;
 

@@ -18,6 +18,8 @@ extern const struct vops gefs_vops;
 #define	emalloc(sz, zero)	malloc((sz), M_TEMP, M_WAITOK | ((zero) ? M_ZERO : 0))
 
 Blk*	gefs_newdblk(Gefs*, Tree*, vlong, int);
+int	gefs_inmem(Gefs*, vlong);
+int	gefs_moveblk(Gefs*, Tree*, Blk*, vlong, int);
 Blk*	gefs_newblk(Gefs*, Tree*, int);
 Blk*	gefs_dupblk(Gefs*, Tree*, Blk*);
 Blk*	gefs_getroot(Gefs*, Tree*, int*, int*);
@@ -41,6 +43,7 @@ void	gefs_startblk(Gefs*, Blk*);
 void	gefs_waitblk(Blk*);
 void	gefs_enqueue(Gefs*, Blk*);
 int	gefs_wbflushall(Gefs*, int);
+int	gefs_wbmax(void);
 void	gefs_wbdrop(Gefs*, Dent*);
 void	gefs_wbabandon(Gefs*, Mount*);
 void	gefs_epochstart(Gefs*);

@@ -1010,7 +1010,7 @@ error:
 	rw_exit(&pde->lk);
 ecreate:
 //	rw_exit(&f->lk);
-	gefs_epochclean(fs);
+	/* our callers hold mutlk, and call gefs_epochclean() after that */
 	return err;
 }
 
@@ -1981,11 +1981,13 @@ gefs_wbtrim(Gefs *fs, Dent *de)
 }
 
 /*
- * Put what waits for de into the tree. If that fails, the file system is
- * read-only, and what we have stays readable.
+ * Put what waits for de into the tree: all, or with max not 0, about that many
+ * blocks. Those are neighbours, and the next ones follow the next time: blocks
+ * that are in the same leaf of the tree cost little more than one.
+ * If that fails, the file system is read-only, and what we have stays readable.
  */
 static int
-gefs_wbflush(Gefs *fs, Dent *de)
+gefs_wbflush(Gefs *fs, Dent *de, int max)
 {
 	char *kbuf, *vbuf, *p, sbuf[Wstatmax];
 	struct {
@@ -1994,10 +1996,10 @@ gefs_wbflush(Gefs *fs, Dent *de)
 		char	k[Nwbatch*Offksz];
 		char	v[Nwbatch*Ptrsz];
 	} *q;
-	int i, n, nm, err;
+	int i, n, nm, err, done;
 	Mount *mnt;
 	Tree *t;
-	Wblk *w;
+	Wblk *w, k;
 
 	rw_assert_wrlock(&fs->mutlk);
 	rw_assert_wrlock(&de->lk);
@@ -2007,10 +2009,17 @@ gefs_wbflush(Gefs *fs, Dent *de)
 	gefs_mapgrow(de, de->d.length);
 	q = malloc(sizeof(*q), M_TEMP, M_WAITOK);
 	err = 0;
+	done = 0;
 	do{
 		t = agetp(&mnt->root);
 		n = 0;
-		for(w = RBT_MIN(Wbtree, &de->wblk); w != NULL && n < Nwbatch;
+		k.off = de->wnext;
+		w = NULL;
+		if(max > 0)
+			w = RBT_NFIND(Wbtree, &de->wblk, &k);
+		if(w == NULL)
+			w = RBT_MIN(Wbtree, &de->wblk);
+		for(; w != NULL && n < Nwbatch;
 		    w = RBT_NEXT(Wbtree, w)){
 			/* as if it was made now; there may be a snapshot since */
 			w->b->bp.gen = t->memgen;
@@ -2029,8 +2038,9 @@ gefs_wbflush(Gefs *fs, Dent *de)
 			q->w[n++] = w;
 		}
 		nm = n;
+		de->wnext = w != NULL ? w->off : 0;
 		/* a deleted file has no entry to store this in */
-		if(w == NULL && de->wstat && !de->gone){
+		if(max == 0 && w == NULL && de->wstat && !de->gone){
 			p = sbuf;
 			*p++ = Owsize|Owmode|Owmtime|Owmuid;
 			PACK64(p, de->d.length);	p += 8;
@@ -2055,11 +2065,22 @@ gefs_wbflush(Gefs *fs, Dent *de)
 			gefs_dropblk(fs, q->w[i]->b);
 			free(q->w[i], M_TEMP, sizeof(Wblk));
 		}
-	}while(!RBT_EMPTY(Wbtree, &de->wblk));
-	if(err == 0)
+		done += n;
+	}while(!RBT_EMPTY(Wbtree, &de->wblk) && (max == 0 || done < max));
+	if(err == 0 && max == 0)
 		de->wstat = 0;
 	free(q, M_TEMP, sizeof(*q));
 	return err;
+}
+
+/*
+ * How many blocks may wait. Each keeps one of the places where the kernel can
+ * map a buffer, so this depends on how many there are.
+ */
+int
+gefs_wbmax(void)
+{
+	return MIN(MAX(bcstats.kvaslots / 8, Nwbmin), Nwbmax);
 }
 
 /*
@@ -2084,9 +2105,21 @@ gefs_wbflushall(Gefs *fs, int max)
 		while(rw_enter(&de->lk, RW_WRITE|RW_NOSLEEP) != 0)
 			tsleep_nsec(&fs->wbq, PRIBIO, "gefswb",
 			    MSEC_TO_NSEC(1));
-		if((err = gefs_wbflush(fs, de)) != 0){
+		/* if some can stay, so can the size, for a sync to store */
+		err = gefs_wbflush(fs, de, max > 0 && !RBT_EMPTY(Wbtree,
+		    &de->wblk) ? fs->nwb - max : 0);
+		if(err != 0 || !RBT_EMPTY(Wbtree, &de->wblk)){
 			rw_exit(&de->lk);
-			return err;
+			if(err != 0)
+				return err;
+			continue;
+		}
+		if(de->wstat){
+			/* all blocks are done, but not the size */
+			if((err = gefs_wbflush(fs, de, 0)) != 0){
+				rw_exit(&de->lk);
+				return err;
+			}
 		}
 		mnt = de->wmnt;
 		gefs_wbunqueue(fs, de);
@@ -2116,18 +2149,20 @@ gefs_wbabandon(Gefs *fs, Mount *mnt)
 }
 
 /*
- * Write to a block that waits, or make one if only a part of it is written.
- * Returns how much was written, -1 for an error, and 0 if the block has to go
- * into the tree now: it is a whole one, or there is so little space that we
- * could run out of it later.
+ * Write to a block that waits, or make one if only a part of it is written, or
+ * if a small write replaces all of it. Returns how much was written, -1 for an
+ * error, and 0 if the block has to go into the tree now: it is one of many
+ * whole ones, or new, or there is so little space that we could run out of it
+ * later.
  */
 static vlong
 gefs_wbwrite(Gefs *fs, Mount *mnt, Dent *de, struct uio *uio, vlong o, vlong n,
-    int *err)
+    int big, int *err)
 {
 	vlong fb, fo, sz, l;
 	Wblk *w;
 	Blk *b, *t;
+	int seq, moved;
 	Tree *r;
 	Bptr bp;
 
@@ -2140,47 +2175,64 @@ gefs_wbwrite(Gefs *fs, Mount *mnt, Dent *de, struct uio *uio, vlong o, vlong n,
 		*err = uiomove(w->b->b->b_data + fo, n, uio);
 		return *err == 0 ? n : -1;
 	}
-	if(n == Blksz || gefs_lowspace(fs, (Nwbmax + 1) * Blksz, 2, 1))
+	if((n == Blksz && (big || fb >= sz)) ||
+	    gefs_lowspace(fs, (gefs_wbmax() + 1) * Blksz, 2, 1))
 		return 0;
 
 	r = agetp(&mnt->root);
 	/* at the end of the file there is more to come: keep it in order */
-	if((b = gefs_newdblk(fs, r, de->d.qid.path,
-	    fo + n == Blksz || o + n >= sz)) == NULL){
-		*err = ENOSPC;
-		return -1;
-	}
+	seq = fo + n == Blksz || o + n >= sz;
 	l = 0;
-	*err = 0;
+	moved = 0;
+	b = t = NULL;
 	if(fb < sz){
-		t = NULL;
-		if((*err = gefs_findblk(fs, r, de, fb, fb + Blksz, &bp)) == 0)
+		l = MIN(sz - fb, Blksz);
+		*err = gefs_findblk(fs, r, de, fb, fb + Blksz, &bp);
+		/* if all of it is replaced, only its buffer is of use */
+		if(*err == 0 && (n < Blksz || gefs_inmem(fs, bp.addr)))
 			t = gefs_getblk(fs, bp, GBraw, err);
-		if(t != NULL){
+		if(*err != 0 && *err != ENOENT)
+			return -1;
+		if(t != NULL && gefs_moveblk(fs, r, t, de->d.qid.path, seq)){
+			b = t;
+			t = NULL;
+			moved = 1;
+		}
+	}
+	if(b == NULL){
+		b = gefs_newdblk(fs, r, de->d.qid.path, seq);
+		if(b == NULL){
+			gefs_dropblk(fs, t);
+			*err = ENOSPC;
+			return -1;
+		}
+		if(t != NULL && n < Blksz){
 			Pstart(t0);
-			l = MIN(sz - fb, Blksz);
 			memcpy(b->b->b_data, t->b->b_data, l);
 			Pend(PFcowcopy, t0);
-			gefs_dropblk(fs, t);
-		}else if(*err != ENOENT)
-			goto Error;
+		}else
+			memset(b->b->b_data, 0, l);
+		gefs_dropblk(fs, t);
 	}
 	memset(b->b->b_data + l, 0, Blksz - l);
-	Pstart(t1);
-	*err = uiomove(b->b->b_data + fo, n, uio);
-	Pend(PFcopyio, t1);
-	if(*err != 0)
-		goto Error;
 	w = malloc(sizeof(Wblk), M_TEMP, M_WAITOK|M_ZERO);
 	w->off = fb;
 	w->b = b;
 	RBT_INSERT(Wbtree, &de->wblk, w);
 	fs->nwb++;
 	gefs_wbqueue(fs, mnt, de);
-	return n;
-Error:
-	gefs_freeblk(fs, r, b);
-	gefs_dropblk(fs, b);
+	Pstart(t1);
+	*err = uiomove(b->b->b_data + fo, n, uio);
+	Pend(PFcopyio, t1);
+	if(*err == 0)
+		return n;
+	/*
+	 * It may have failed half way. The old block still counts, unless
+	 * gefs_moveblk() took it: then the new one stays, with what was
+	 * written. Our caller cuts off what is behind the end.
+	 */
+	if(!moved)
+		gefs_wbfree(fs, de, w);
 	return -1;
 }
 
@@ -2324,7 +2376,7 @@ gefs_write(void *v)
 
 	vlong n, o, c, w, nkv;
 	ulong msz;
-	int i, j, grown, flushed;
+	int i, j, grown, flushed, big;
 	Xdir od;
 	Bptr *bp;
 	Msg *kv;
@@ -2358,9 +2410,9 @@ gefs_write(void *v)
 	while(de->trunc)
 		rwsleep(&de->truncrz, &fs->mutlk, IPL_NONE, "truncate", 0);
 	flushed = 0;
-	if(fs->nwb >= Nwbmax){
+	if(fs->nwb >= gefs_wbmax()){
 		flushed = 1;
-		if((err = gefs_wbflushall(fs, Nwbmax / 2)) != 0){
+		if((err = gefs_wbflushall(fs, gefs_wbmax() - 2*Nwbatch)) != 0){
 			rw_exit(&fs->mutlk);
 			free(kv, M_TEMP, msz);
 			return err;
@@ -2371,6 +2423,7 @@ gefs_write(void *v)
 	w = 0;
 	o = uio->uio_offset;
 	c = uio->uio_resid;
+	big = c > 4*Blksz;
 	if(o < 0 || o >= (1ULL<<63) - c){
 		err = ENOSPC;
 		goto error;
@@ -2389,7 +2442,7 @@ gefs_write(void *v)
 	while(c != 0){
 		assert(i < nkv);
 		assert(w == 0 || o%Blksz == 0);
-		if((n = gefs_wbwrite(fs, mnt, de, uio, o, c, &err)) == -1)
+		if((n = gefs_wbwrite(fs, mnt, de, uio, o, c, big, &err)) == -1)
 			goto ewrite;
 		if(n > 0){
 			w += n;
@@ -2440,7 +2493,7 @@ gefs_write(void *v)
 	PACK32(p, de->d.uid);
 	p += 4;
 
-	if(i == 0 && !gefs_lowspace(fs, (Nwbmax + 1) * Blksz, 2, 1)){
+	if(i == 0 && !gefs_lowspace(fs, (gefs_wbmax() + 1) * Blksz, 2, 1)){
 		/* nothing for the tree now: let this wait too */
 		de->wstat = 1;
 		gefs_wbqueue(fs, mnt, de);
@@ -2586,7 +2639,7 @@ gefs_setattr(void *v)
 	/* the rest of this only knows what is in the tree */
 	if(vap->va_size != VNOVAL && vap->va_size != de->d.length &&
 	    de->wqueued){
-		if((err = gefs_wbflush(fs, de)) != 0)
+		if((err = gefs_wbflush(fs, de, 0)) != 0)
 			goto Error;
 		gefs_wbunqueue(fs, de);
 		gefs_clunkdent(mnt, de);	/* the vnode has one too */

@@ -15,6 +15,7 @@
  */
 #include <sys/types.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/gefs.h>
 
@@ -117,6 +118,21 @@ static void w_read1k(int i)	{ rd(i, 1024, 1024); }
 static void w_read16k(int i)	{ rd(i, 16384, 16384); }
 static void w_read100k(int i)	{ rd(i, 102400, 16384); }
 
+/* as libMicro's mmap: map 128k and unmap it, touching nothing */
+static void
+mm(int flags)
+{
+	void *p;
+
+	if ((p = mmap(NULL, 128 * 1024, PROT_READ | PROT_WRITE, flags, fd,
+	    0)) == MAP_FAILED)
+		err(1, "mmap");
+	munmap(p, 128 * 1024);
+}
+
+static void w_mmapsh(int i)	{ (void)i; mm(MAP_SHARED); }
+static void w_mmappriv(int i)	{ (void)i; mm(MAP_PRIVATE); }
+
 static void
 w_write1k(int i)
 {
@@ -146,6 +162,8 @@ static const struct {
 	{ "read-1k",	w_read1k,	1 },
 	{ "read-16k",	w_read16k,	1 },
 	{ "read-100k",	w_read100k,	4 },
+	{ "mmap-shared", w_mmapsh,	1 },	/* 128k */
+	{ "mmap-priv",	w_mmappriv,	1 },
 	{ "write-1k",	w_write1k,	10 },
 	{ "write-16k",	w_write16k,	10 },
 };

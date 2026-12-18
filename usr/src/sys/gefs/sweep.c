@@ -356,7 +356,7 @@ gefs_reuse(Gefs *fs, int tail)
 	for(i = 0; i < 200 && gefs_lowspace(fs, 0, 2, 1); i++){
 		if(fs->waitok)
 			break;
-		tsleep_nsec(&fs->epoch, PWAIT, "gefsreuse", MSEC_TO_NSEC(1));
+		gefs_epochsleep(fs, PWAIT, "gefsreuse", MSEC_TO_NSEC(1));
 		gefs_epochclean(fs);
 	}
 	rw_enter(&fs->synclk, RW_WRITE);
@@ -507,7 +507,7 @@ gefs_drain(Gefs *fs)
 
 	for(i = 0; i < 3; i++)
 		while(!gefs_epochclean(fs))
-			tsleep_nsec(&fs->epoch, PWAIT, "gefsdrain",
+			gefs_epochsleep(fs, PWAIT, "gefsdrain",
 			    MSEC_TO_NSEC(1));
 }
 

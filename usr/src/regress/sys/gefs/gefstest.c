@@ -1658,6 +1658,104 @@ t_chflagscheck(void)
 }
 
 /*
+ * Blocks that were read stay held by the file (gefs_bcput() in the
+ * kernel), once a sync made them clean; every change must still be
+ * seen, through another descriptor and another name of the file too.
+ */
+#define BCSZ	(48 * BLK)
+static void
+bcread(int fd, const char *mem, size_t size, const char *what, int r)
+{
+	static char buf[BCSZ];
+	ssize_t n;
+
+	n = pread(fd, buf, BCSZ, 0);
+	ok(n == (ssize_t)size && memcmp(buf, mem, size) == 0,
+	    "round %d, after %s: read %zd of %zu, %s", r, what, n, size,
+	    n == (ssize_t)size ? "different data" : "wrong size");
+}
+
+static void
+t_bcache(void)
+{
+	static char mem[BCSZ], blk[BLK];
+	size_t size = BCSZ, off, len;
+	const char *what;
+	int fd, rd, ln, r, i;
+	char *p;
+
+	srnd(seed);
+	pattern(mem, BCSZ, 0, 1);
+	mkfile("f", BCSZ, 1);
+	must(link("f", "g"), "link");
+	fd = must(open("f", O_RDWR), "open");
+	rd = must(open("f", O_RDONLY), "open");
+	ln = must(open("g", O_RDONLY), "open");
+	for (r = 0; r < (count > 0 ? count : 60); r++) {
+		sync();			/* clean blocks are the ones held */
+		for (i = 0; i < 2; i++) {
+			bcread(rd, mem, size, "sync", r);
+			bcread(ln, mem, size, "sync, other name", r);
+		}
+		off = size > 0 ? rnd(size) : 0;
+		switch (r % 5) {
+		case 0:
+			what = "a small write";
+			len = MIN(1 + rnd(3000), BCSZ - off);
+			pattern(blk, len, off, r + 7);
+			xwrite(fd, blk, len, off);
+			memcpy(mem + off, blk, len);
+			if (off + len > size)
+				size = off + len;
+			break;
+		case 1:
+			what = "whole blocks";
+			off &= ~(off_t)(BLK - 1);
+			for (i = 0; i < 3 && off + BLK <= BCSZ; i++, off += BLK) {
+				pattern(blk, BLK, off, r + 11);
+				xwrite(fd, blk, BLK, off);
+				memcpy(mem + off, blk, BLK);
+				if (off + BLK > size)
+					size = off + BLK;
+			}
+			break;
+		case 2:
+			what = "a cut";
+			must(ftruncate(fd, off), "ftruncate");
+			size = off;
+			break;
+		case 3:
+			what = "growing";
+			must(ftruncate(fd, BCSZ), "ftruncate");
+			memset(mem + size, 0, BCSZ - size);
+			size = BCSZ;
+			break;
+		default:
+			what = "mmap";
+			if (size == 0)
+				continue;
+			off = rnd(size);
+			len = MIN(1 + rnd(2 * BLK), size - off);
+			p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+			    fd, 0);
+			if (p == MAP_FAILED)
+				err(1, "FAIL: mmap");
+			pattern(p + off, len, off, r + 13);
+			pattern(mem + off, len, off, r + 13);
+			must(msync(p, size, MS_SYNC), "msync");
+			munmap(p, size);
+			break;
+		}
+		bcread(rd, mem, size, what, r);
+		bcread(ln, mem, size, what, r);
+		bcread(fd, mem, size, what, r);
+	}
+	close(fd);
+	close(rd);
+	close(ln);
+}
+
+/*
  * Random operations on one file, compared with a copy in memory.
  * With "tail" the file may be cut in the middle of a block and then
  * grow again, see staletail.
@@ -2862,6 +2960,7 @@ static const struct test {
 	{ "exec", t_exec },
 	{ "attr", t_attr },		{ "fsx", t_fsx },
 	{ "chflags", t_chflags },	{ "chflagscheck", t_chflagscheck },
+	{ "bcache", t_bcache },
 	{ "fsxtail", t_fsxtail },	{ "tree", t_tree },
 	{ "treecheck", t_treecheck },	{ "parallel", t_parallel },
 	{ "fsync", t_fsync },		{ "enospc", t_enospc },

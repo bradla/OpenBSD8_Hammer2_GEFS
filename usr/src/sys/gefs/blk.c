@@ -1496,7 +1496,7 @@ void
 gefs_epochstart(Gefs *fs)
 {
 	atomic_add_int_nv(&fs->epoch, Ectr);
-	membar_enter();
+	membar_enter_after_atomic();	/* the add is a full barrier */
 }
 
 void
@@ -1507,8 +1507,22 @@ gefs_epochend(Gefs *fs)
 	assert((atomic_load_int(&fs->epoch) & ~Emask) != 0);
 	membar_exit();
 	e = atomic_add_int_nv(&fs->epoch, -Ectr);
-	if((e & ~0x3) == 0)
+	/* wakeup() takes the scheduler's lock: only if somebody sleeps */
+	if((e & ~0x3) == 0 && atomic_load_int(&fs->epochwant) != 0)
 		wakeup(&fs->epoch);
+}
+
+/*
+ * Sleep on &fs->epoch: gefs_epochend() wakes us only if we say so.
+ * Who sleeps here wakes up anyway after nsec, so a wakeup that comes
+ * before the tsleep is lost only for that long.
+ */
+void
+gefs_epochsleep(Gefs *fs, int pri, const char *wmesg, uint64_t nsec)
+{
+	atomic_inc_int(&fs->epochwant);
+	tsleep_nsec(&fs->epoch, pri, wmesg, nsec);
+	atomic_dec_int(&fs->epochwant);
 }
 
 /*
@@ -1533,7 +1547,7 @@ epochclean(Gefs *fs, int wait)
 	while(rw_enter(&fs->epochlk, RW_WRITE|RW_NOSLEEP) != 0){
 		if(!wait || atomic_load_int(&fs->nlimbo) < Nlimbo)
 			return 0;
-		tsleep_nsec(&fs->epoch, PWAIT, "gefslimbo", MSEC_TO_NSEC(1));
+		gefs_epochsleep(fs, PWAIT, "gefslimbo", MSEC_TO_NSEC(1));
 	}
 	delay = 0;
 Again:
@@ -1547,7 +1561,7 @@ Again:
 		}
 		if(delay++ == 300)
 			printf("gefs: stalled epoch %lx\n", e);
-		tsleep_nsec(&fs->epoch, PWAIT, "gefsepoch", MSEC_TO_NSEC(delay));
+		gefs_epochsleep(fs, PWAIT, "gefsepoch", MSEC_TO_NSEC(delay));
 		goto Again;
 	}
 	/*
@@ -1625,7 +1639,7 @@ gefs_epochdrain(Gefs *fs)
 		if(atomic_load_int(&fs->nlimbo) == 0)
 			break;
 		/* a reader; this takes a clock tick or two, if none wakes us */
-		tsleep_nsec(&fs->epoch, PRIBIO, "gefsfree", MSEC_TO_NSEC(1));
+		gefs_epochsleep(fs, PRIBIO, "gefsfree", MSEC_TO_NSEC(1));
 	}
 }
 

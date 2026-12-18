@@ -21,7 +21,7 @@ COUNT?=
 
 TESTS=		rmdir rename renameloop looprace link namecache names readdir \
 		readdir2 seekdir nlink truncate \
-		staletail sparse blockmap readahead small randwrite \
+		staletail sparse blockmap bcache readahead small randwrite \
 		unlinked openrace orphan append mmap mmapself exec \
 		attr chflags fsx fsxtail tree parallel fsync remount crash \
 		header damaged extract space enospc \

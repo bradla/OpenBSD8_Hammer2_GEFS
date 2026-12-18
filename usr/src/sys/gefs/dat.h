@@ -639,6 +639,7 @@ struct Gefs {
 	/* files that are newer than the tree; protected by mutlk */
 	TAILQ_HEAD(, Dent) wbq;
 	int	nwb;		/* blocks of all of them */
+	Along	nbc;		/* blocks held in Dent maps: gefs_bcput() */
 	Along	nfreed;		/* blocks freed since the last sync */
 
 	/* see gefs_commit(); the kernel lock protects these */
@@ -652,6 +653,7 @@ struct Gefs {
 	int	fixsb1;		/* sb1 on the disk is an old one */
 
 	Along	epoch;	/* reader count << 2 | generation */
+	Along	epochwant;	/* sleeping on &epoch: gefs_epochsleep() */
 	Aptr	limbo[3]; /* Limbo* */
 	Along	nlimbo;
 	struct rwlock	epochlk;
@@ -749,6 +751,7 @@ RBT_PROTOTYPE(Wbtree, Wblk, ent, gefs_wbcmp);
 struct Dmap {
 	vlong	off;	/* -1: not used */
 	Bptr	bp;
+	Blk	*b;	/* the block, held: see gefs_bcput() */
 };
 
 /*
@@ -775,6 +778,7 @@ struct Dvp {
 
 struct Dent {
 	struct rwlock lk;
+	Gefs	*fs;
 	Key	k;
 	Key mk;
 	Xdir	d;

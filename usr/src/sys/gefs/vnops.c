@@ -181,6 +181,7 @@ gefs_getdent(Mount *mnt, vlong pqid, Xdir *d)
 		return nil;
 	}
 	de->d = *d;
+	de->fs = mnt->fs;
 	de->ref = 1;
 	de->up = pqid;
 	e = packdkey(de->buf, sizeof(de->buf), pqid, d->name, strlen(d->name));
@@ -317,6 +318,7 @@ gefs_clunkdent(Mount *mnt, Dent *de)
 	KASSERT(!de->wqueued && RBT_EMPTY(Wbtree, &de->wblk));
 	lf_purgelocks(&de->lockf);
 	free(de->dcur, M_TEMP, Ndcur*sizeof(Dcur));
+	gefs_bcdrop(de);
 	free(de->map, M_TEMP, de->nmap * sizeof(Dmap));
 	free(de, M_TEMP, sizeof(Dent));
 }
@@ -2054,8 +2056,10 @@ gefs_mapgrow(Dent *de, vlong sz)
 		return;
 	if((m = mallocarray(n, sizeof(Dmap), M_TEMP, M_NOWAIT)) == NULL)
 		return;
-	for(i = 0; i < n; i++)
+	for(i = 0; i < n; i++){
 		m[i].off = -1;
+		m[i].b = NULL;
+	}
 	mtx_enter(&de->maplk);
 	o = m;
 	on = n;
@@ -2076,14 +2080,22 @@ static void
 gefs_mapput(Dent *de, vlong fb, Bptr bp)
 {
 	Dmap *m;
+	Blk *b;
 
+	b = NULL;
 	mtx_enter(&de->maplk);
 	if(de->map != NULL){
 		m = &de->map[(fb >> Lgblk) & (de->nmap - 1)];
+		if(m->b != NULL && (m->off != fb || m->bp.addr != bp.addr)){
+			b = m->b;
+			m->b = NULL;
+		}
 		m->off = fb;
 		m->bp = bp;
 	}
 	mtx_leave(&de->maplk);
+	if(b != NULL)
+		gefs_bcrele(de->fs, b);
 }
 
 static void
@@ -2096,6 +2108,109 @@ gefs_mapclr(Dent *de)
 		de->map[i].off = -1;
 	de->mapnext = 0;
 	mtx_leave(&de->maplk);
+	gefs_bcdrop(de);
+}
+
+/*
+ * The block cache: a data block that was read stays held in its Dmap
+ * entry (m->b), so that reading it again skips the buffer cache, the
+ * Blk and pinning it, which cost more than the copy for most reads.
+ * A held block is the file's: every change of where a block of the file
+ * is goes through gefs_mapput() or gefs_mapclr(), which let it go, and
+ * a freed block is reused only after the epoch. gefs_inactive() lets
+ * them go when no vnode of the file is in use, so that only files in use
+ * hold any, and gefs_clunkdent() does when the Dent goes. They keep their
+ * buffers busy and mapped: so there are at most gefs_bcmax() in all, and
+ * only clean blocks are held.
+ */
+int
+gefs_bcmax(void)
+{
+	return gefs_wbmax() / 2;
+}
+
+void
+gefs_bcrele(Gefs *fs, Blk *b)
+{
+	atomic_dec_int(&fs->nbc);
+	gefs_dropblk(fs, b);
+}
+
+/* hold b, the block at fb, in its Dmap entry, if there is room */
+void
+gefs_bcput(Gefs *fs, Dent *de, vlong fb, Blk *b)
+{
+	Dmap *m;
+
+	if(atomic_load_int(&fs->nbc) >= gefs_bcmax() ||
+	    !gefs_checkflag(b, Bpin, Bdirty|Bstatic|Blimbo|Bfreed) ||
+	    ISSET(b->b->b_flags, B_DELWRI))
+		return;
+	mtx_enter(&de->maplk);
+	if(de->map != NULL && gefs_mapok(de)){
+		m = &de->map[(fb >> Lgblk) & (de->nmap - 1)];
+		if(m->off == fb && m->bp.addr == b->bp.addr && m->b == NULL){
+			m->b = gefs_holdblk(b);
+			atomic_inc_int(&fs->nbc);
+		}
+	}
+	mtx_leave(&de->maplk);
+}
+
+/* the held block at fb, held once more for the caller, or NULL */
+Blk*
+gefs_bcget(Dent *de, vlong fb)
+{
+	Dmap *m;
+	Blk *b;
+
+	b = NULL;
+	mtx_enter(&de->maplk);
+	if(de->map != NULL && gefs_mapok(de)){
+		m = &de->map[(fb >> Lgblk) & (de->nmap - 1)];
+		if(m->off == fb && m->b != NULL)
+			b = gefs_holdblk(m->b);
+	}
+	mtx_leave(&de->maplk);
+	return b;
+}
+
+/* let the held block at fb go: gefs_moveblk() can take its buffer then */
+void
+gefs_bcdrop1(Dent *de, vlong fb)
+{
+	Dmap *m;
+	Blk *b;
+
+	b = NULL;
+	mtx_enter(&de->maplk);
+	if(de->map != NULL){
+		m = &de->map[(fb >> Lgblk) & (de->nmap - 1)];
+		if(m->off == fb){
+			b = m->b;
+			m->b = NULL;
+		}
+	}
+	mtx_leave(&de->maplk);
+	if(b != NULL)
+		gefs_bcrele(de->fs, b);
+}
+
+/* let all held blocks go; nobody else changes the map meanwhile */
+void
+gefs_bcdrop(Dent *de)
+{
+	Blk *b;
+	int i;
+
+	for(i = 0; i < de->nmap; i++){
+		mtx_enter(&de->maplk);
+		b = de->map[i].b;
+		de->map[i].b = NULL;
+		mtx_leave(&de->maplk);
+		if(b != NULL)
+			gefs_bcrele(de->fs, b);
+	}
 }
 
 /*
@@ -2505,6 +2620,7 @@ gefs_wbwrite(Gefs *fs, Mount *mnt, Dent *de, struct uio *uio, vlong o, vlong n,
 	b = t = NULL;
 	if(fb < sz){
 		l = MIN(sz - fb, Blksz);
+		gefs_bcdrop1(de, fb);	/* or gefs_moveblk() can't take it */
 		*err = gefs_findblk(fs, r, de, fb, fb + Blksz, &bp);
 		/* if all of it is replaced, only its buffer is of use */
 		if(*err == 0 && (n < Blksz || gefs_inmem(fs, bp.addr)))
@@ -2888,10 +3004,13 @@ gefs_getattr(void *v)
 
 	mnt = vp->v_mount->mnt_data;
 	fs = mnt->fs;
-	gefs_epochstart(fs);
 	nsub = -1;
-	if(vp->v_type == VDIR && !dent->gone)
+	/* only counting subdirectories looks at the tree: mmap(2) calls this */
+	if(vp->v_type == VDIR && !dent->gone){
+		gefs_epochstart(fs);
 		nsub = gefs_nsub(fs, mnt, dent);
+		gefs_epochend(fs);
+	}
 	rw_enter(&dent->lk, RW_READ);
 	vattr_null(vap);
 	dir2statbuf(&dent->d, vap);
@@ -2900,7 +3019,6 @@ gefs_getattr(void *v)
 		vap->va_nlink = dent->gone ? 0 : nsub < 0 ? 1 : 2 + nsub;
 	vap->va_fsid = mnt->dev;	/* see gefs_snapdev() */
 	rw_exit(&dent->lk);
-	gefs_epochend(fs);
 	return 0;
 }
 
@@ -3612,13 +3730,19 @@ gefs_readb(Gefs *fs, Tree *t, Dent *d, vlong o, vlong end, vlong *fop,
 	Wblk *w;
 	Bptr bp;
 
+	Blk *b;
+
 	*err = 0;
 	*fop = o & (Blksz-1);
 	if((w = gefs_wbfind(d, o - *fop)) != NULL)
 		return gefs_holdblk(w->b);
+	if((b = gefs_bcget(d, o - *fop)) != NULL)
+		return b;
 	if((*err = gefs_findblk(fs, t, d, o - *fop, end, &bp)) != 0)
 		return NULL;
-	return gefs_getblkra(fs, bp, GBraw, ra, err);
+	if((b = gefs_getblkra(fs, bp, GBraw, ra, err)) != NULL)
+		gefs_bcput(fs, d, o - *fop, b);
+	return b;
 }
 
 /*
@@ -4003,19 +4127,25 @@ gefs_inactive(void *v)
 			de->orphan = 0;
 		rw_exit(&de->vlk);
 	}
-	/* nobody reads the directory now: where readers were is no use */
-	if(de != NULL && de->dcur != NULL){
+	/*
+	 * Nobody reads the file or directory now: where readers were in
+	 * a directory is no use, and held blocks of a file only take
+	 * buffers (gefs_bcput()). A deleted one's are let go before its
+	 * data is cleared below.
+	 */
+	if(de != NULL && (de->dcur != NULL || atomic_load_int(&de->fs->nbc))){
 		rw_enter(&de->vlk, RW_READ);
 		inuse = 0;
 		for(dv = de->vps; dv != NULL; dv = dv->next)
 			if(dv->vp != vp && dv->vp->v_usecount > 0)
 				inuse = 1;
 		rw_exit(&de->vlk);
-		if(!inuse){
+		if(!inuse || last){
 			rw_enter(&de->lk, RW_WRITE);
 			free(de->dcur, M_TEMP, Ndcur*sizeof(Dcur));
 			de->dcur = NULL;
 			de->ndcur = 0;
+			gefs_bcdrop(de);
 			rw_exit(&de->lk);
 		}
 	}

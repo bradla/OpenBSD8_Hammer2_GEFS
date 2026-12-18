@@ -61,6 +61,7 @@ doumount() { umount $MNT || fail "umount $MNT"; }
 cleanup() {
 	cd /
 	umount $MNT.snap 2>/dev/null && rmdir $MNT.snap
+	umount $MNT.snap2 2>/dev/null && rmdir $MNT.snap2
 	umount $MNT 2>/dev/null || umount -f $MNT 2>/dev/null
 	for v in $vnds; do vnconfig -u $v; done
 	rm -f $IMG $IMG.copy check.out
@@ -430,6 +431,53 @@ mounttwice)
 	rmdir $MNT.snap
 	domount
 	[ "$(cat $MNT/one)" = one ] || fail "after remount"
+	;;
+attr)
+	setup 512
+	t attr || exit 1
+	# and after a remount, as the tree has it
+	mkdir $MNT/m && touch -t 200001010000 $MNT/m && touch $MNT/m/f
+	doumount; domount
+	[ "$(stat -f %Sm -t %Y $MNT/m)" != 2000 ] ||
+	    fail "after remount, the directory has the old mtime"
+	;;
+nlink)
+	# link counts of directories, and the same after a remount
+	setup 512
+	t nlink || exit 1
+	doumount; domount
+	t nlinkcheck || fail "after remount"
+	;;
+snapdev)
+	# each snapshot has a st_dev of its own, or its files would be the
+	# files in main to cp(1) and diff(1): they have the same inode
+	# numbers. main has the disk's, as on ffs; two mounts of one
+	# snapshot have the same files, so the same st_dev too.
+	[ $FS = gefs ] || { echo "only for gefs, skipped"; exit 0; }
+	setup 512
+	B=$MNT.snap B2=$MNT.snap2
+	mkdir -p $B $B2 || exit 1
+	echo old >$MNT/f; sync
+	(cd $MNT && gefs snap main s1) || fail "snap"
+	echo new >$MNT/f
+	mount_gefs /dev/$dev $B s1 || fail "mount s1"
+	mount_gefs /dev/$dev $B2 s1 || fail "mount s1 again"
+	d() { stat -f %d $1; }
+	[ "$(d $MNT)" = "$(stat -f %r /dev/$dev)" ] ||
+	    fail "main: st_dev $(d $MNT), the disk is $(stat -f %r /dev/$dev)"
+	[ "$(d $MNT/f)" = "$(d $MNT)" ] || fail "main: f has $(d $MNT/f)"
+	[ "$(d $B)" != "$(d $MNT)" ] || fail "s1 has the st_dev of main"
+	[ "$(d $B/f)" = "$(d $B)" ] || fail "s1: f has $(d $B/f)"
+	[ "$(d $B2/f)" = "$(d $B/f)" ] || fail "two mounts of s1 differ"
+	diff $B/f $MNT/f >/dev/null && fail "diff: old f and new f are the same"
+	cp $B/f $MNT/f || fail "cp from the snapshot"
+	[ "$(cat $MNT/f)" = old ] || fail "after cp, f is $(cat $MNT/f)"
+	s=$(d $B)
+	umount $B2; umount $B
+	mount_gefs /dev/$dev $B s1 || fail "mount s1, the next time"
+	[ "$(d $B)" = $s ] || fail "s1: st_dev $(d $B), before $s"
+	umount $B; rmdir $B $B2
+	(cd $MNT && gefs delsnap s1) || fail "delsnap"
 	;;
 snapmounted)
 	# a snapshot of a mounted snapshot, mounted right away, keeps what

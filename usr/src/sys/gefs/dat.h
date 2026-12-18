@@ -13,6 +13,7 @@ typedef struct Conn	Conn;
 typedef struct Cron	Cron;
 typedef struct Dent	Dent;
 typedef struct Dcur	Dcur;
+typedef struct Uioproc	Uioproc;
 typedef struct Dmap	Dmap;
 typedef struct Dvp	Dvp;
 typedef struct Wblk	Wblk;
@@ -333,6 +334,7 @@ enum{
 	Owuid	= 1<<4,	/* [4]uid: set uid */
 	Owgid	= 1<<5,	/* [4]uid: set gid */
 	Owmuid	= 1<<6,	/* [4]uid: set muid */
+	Touchsz	= 1+8,	/* Owmtime and the time: gefs_touch() */
 };
 
 /* bits in Qid.type */
@@ -757,6 +759,12 @@ struct Dcur {
 	char	name[Maxent];
 };
 
+/* A process copying to or from user memory with de->lk held */
+struct Uioproc {
+	struct proc	*p;
+	Uioproc	*next;
+};
+
 /* A vnode of a Dent: each mount of a snapshot has its own. */
 struct Dvp {
 	Dvp	*next;
@@ -778,6 +786,12 @@ struct Dent {
 	char	orphan;		/* gone, and has a Korph record */
 	char	trunc;
 	Dcur	*dcur;	/* where readers of this dir are, see gefs_readdir() */
+	struct mutex	uiolk;	/* protects uiop */
+	Uioproc	*uiop;		/* see gefs_uioenter() */
+	struct mutex	sublk;	/* protects the next three: gefs_nsub() */
+	vlong	nsub;		/* subdirectories, if nsubok */
+	int	nsubgen;	/* odd while they change */
+	char	nsubok;
 	int	ndcur;	/* the next one to use */
 	char	mkbuf[9];	/* Kino key: 1 type byte + 8-byte qid */
 	struct lockf_state *lockf;	/* byte-range locks (fcntl/flock) */
@@ -843,6 +857,7 @@ struct Mount {
 	int	orphdone;	/* gefs_orphans() was here */
 	int	hasroot;	/* rootqid is valid */
 	uvlong	rootqid;	/* file number of the root directory */
+	dev_t	dev;		/* st_dev of its files, see gefs_snapdev() */
 
 	/* open directory entries */
 	struct rwlock	dtablk;

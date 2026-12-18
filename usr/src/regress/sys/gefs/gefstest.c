@@ -828,6 +828,122 @@ t_seekdir(void)
 	free(seen);
 }
 
+/* ---- link counts of directories ---- */
+
+/* subdirectories, from readdir() */
+static int
+nsubdir(const char *name)
+{
+	struct dirent *de;
+	DIR *d;
+	int n = 0;
+
+	if ((d = opendir(name)) == NULL)
+		err(1, "FAIL: opendir %s", name);
+	while ((de = readdir(d)) != NULL)
+		if (de->d_type == DT_DIR && strcmp(de->d_name, ".") != 0 &&
+		    strcmp(de->d_name, "..") != 0)
+			n++;
+	closedir(d);
+	return n;
+}
+
+/* the link count of a directory is 2 and one for each subdirectory */
+static void
+nlinkok(const char *name, int want, const char *what)
+{
+	struct stat st;
+
+	must(stat(name, &st), name);
+	if (want < 0)
+		want = 2 + nsubdir(name);
+	ok(st.st_nlink == (nlink_t)want, "%s: %s has %u links, "
+	    "not %d", what, name, (unsigned)st.st_nlink, want);
+}
+
+static void
+t_nlink(void)
+{
+	struct stat st;
+	char name[64];
+	pid_t pid;
+	int i, fd;
+
+	must(mkdir("a", 0755), "mkdir a");
+	must(mkdir("b", 0755), "mkdir b");
+	nlinkok("a", 2, "new");
+	for (i = 0; i < 20; i++) {
+		snprintf(name, sizeof(name), "a/d%d", i);
+		must(mkdir(name, 0755), name);
+	}
+	mkfile("a/f", 0, 0);
+	nlinkok("a", 22, "20 subdirectories");
+	nlinkok(".", 4, "a and b");
+	nlinkok("a/d5", 2, "empty");
+	/* to another directory, a new name, over an empty one */
+	must(rename("a/d0", "b/d0"), "rename a/d0 b/d0");
+	nlinkok("a", 21, "one moved out");
+	nlinkok("b", 3, "one moved in");
+	must(rename("a/d1", "a/e1"), "rename a/d1 a/e1");
+	nlinkok("a", 21, "renamed in place");
+	must(mkdir("b/empty", 0755), "mkdir b/empty");
+	must(rename("a/d2", "b/empty"), "rename a/d2 b/empty");
+	nlinkok("a", 20, "moved over an empty one");
+	nlinkok("b", 4, "an empty one replaced");
+	must(mkdir("a/d4/x", 0755), "mkdir a/d4/x");
+	must(rename("a/d3", "a/d4/x"), "rename a/d3 a/d4/x");
+	nlinkok("a", 19, "over an empty one, below");
+	nlinkok("a/d4", 3, "replaced below");
+	must(rmdir("a/d5"), "rmdir a/d5");
+	nlinkok("a", 18, "rmdir");
+	/* files do not count, failures change nothing */
+	must(rename("a/f", "b/f"), "rename a/f b/f");
+	ok(mkdir("a/d6", 0755) == -1 && errno == EEXIST, "mkdir of a name "
+	    "there");
+	ok(rmdir("a/d4") == -1, "rmdir of a full directory");
+	ok(rename("b/f", "a/d6") == -1, "rename of a file over a directory");
+	nlinkok("a", 18, "after failures");
+	nlinkok("b", 4, "after failures");
+	nlinkok("a", -1, "as readdir() has it");
+	nlinkok("b", -1, "as readdir() has it");
+	/* a directory that is gone */
+	must(mkdir("g", 0755), "mkdir g");
+	fd = must(open("g", O_RDONLY), "open g");
+	must(rmdir("g"), "rmdir g");
+	must(fstat(fd, &st), "fstat g");
+	ok(st.st_nlink == 0, "removed directory has %u links",
+	    (unsigned)st.st_nlink);
+	close(fd);
+	nlinkok(".", 4, "g removed");
+
+	/* stat() while another makes and removes directories */
+	must(mkdir("c", 0755), "mkdir c");
+	if ((pid = fork()) == -1)
+		err(1, "fork");
+	if (pid == 0) {
+		for (i = 0; i < 3000; i++) {
+			snprintf(name, sizeof(name), "c/x%d", i % 50);
+			if (mkdir(name, 0755) == -1)
+				rmdir(name);
+		}
+		_exit(0);
+	}
+	while (waitpid(pid, NULL, WNOHANG) == 0)
+		must(stat("c", &st), "stat c");
+	nlinkok("c", -1, "after a race");
+}
+
+/* after a remount the counts come from the disk, the same */
+static void
+t_nlinkcheck(void)
+{
+	nlinkok("a", 18, "after remount");
+	nlinkok("b", 4, "after remount");
+	nlinkok("c", -1, "after remount");
+	nlinkok("a/d4", 3, "after remount");
+	nlinkok(".", 5, "after remount");
+}
+
 /* ---- file contents ---- */
 
 static void
@@ -1137,6 +1253,87 @@ t_append(void)
 }
 
 /* a file that was mapped, is rewritten, and is then mapped again */
+/*
+ * read and write between a file and a mapping of itself: as on ffs
+ * the copy fails with EFAULT when the page has to be read in, as that
+ * would need the file's lock again; it must not hang, nor panic, also
+ * with a writer waiting for that lock.
+ */
+#define MSLEN	(40 * BLK)
+static void
+t_mmapself(void)
+{
+	char *m;
+	pid_t pid[5];
+	int fd, i, p, n, r, bad = 0, st;
+
+	mkfile("f", MSLEN, 7);
+	fd = must(open("f", O_RDWR), "open f");
+	for (i = 0; i < 20; i++) {
+		m = mmap(NULL, MSLEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		    0);
+		if (m == MAP_FAILED)
+			err(1, "FAIL: mmap");
+		r = pread(fd, m + (i % 10) * BLK, 5 * BLK, (i + 13) % 30 * BLK);
+		if (r != 5 * BLK && !(r == -1 && errno == EFAULT))
+			bad++;
+		r = pwrite(fd, m + (i + 5) % 30 * BLK, 2 * BLK, i % 20 * BLK);
+		if (r != 2 * BLK && !(r == -1 && errno == EFAULT))
+			bad++;
+		must(munmap(m, MSLEN), "munmap");
+	}
+	ok(bad == 0, "alone: %d answers neither done nor EFAULT", bad);
+
+	/* three read into their mapping, two write, one from its mapping */
+	for (p = 0; p < 5; p++) {
+		if ((pid[p] = fork()) == -1)
+			err(1, "fork");
+		if (pid[p] != 0)
+			continue;
+		srnd(seed * 7919 + p);
+		for (i = 0; i < 1500; i++) {
+			if (p == 4) {
+				if (pwrite(fd, "xyz", 3, rnd(MSLEN)) != 3)
+					_exit(1);
+				continue;
+			}
+			m = mmap(NULL, MSLEN, PROT_READ | PROT_WRITE,
+			    MAP_SHARED, fd, 0);
+			if (m == MAP_FAILED)
+				_exit(1);
+			if (p < 3)
+				r = pread(fd, m + rnd(30) * BLK, 5 * BLK,
+				    rnd(30) * BLK);
+			else
+				r = pwrite(fd, m + rnd(30) * BLK, BLK,
+				    rnd(30) * BLK);
+			if (r == -1 && errno != EFAULT)
+				_exit(1);
+			munmap(m, MSLEN);
+		}
+		_exit(0);
+	}
+	for (n = 0, i = 0; i < 600 && n < 5; i++) {
+		for (p = 0; p < 5; p++)
+			if (pid[p] != 0 && waitpid(pid[p], &st, WNOHANG) ==
+			    pid[p]) {
+				if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+					bad++;
+				pid[p] = 0;
+				n++;
+			}
+		if (n < 5)
+			usleep(100000);
+	}
+	ok(n == 5, "readers and writers: %d of 5 still running after 60 s",
+	    5 - n);
+	ok(bad == 0, "readers and writers: %d failed", bad);
+	for (p = 0; p < 5; p++)
+		if (pid[p] != 0)
+			kill(pid[p], SIGKILL);
+	close(fd);
+}
+
 static void
 t_mmap(void)
 {
@@ -1224,6 +1421,18 @@ t_exec(void)
 	    "write to a running program is refused");
 }
 
+/* set an old mtime on dir, do something in it: the mtime is new */
+#define mtimechg(dir, what, op) do {					\
+	struct timespec ts_[2] = { { 1000000000, 0 }, { 2000000000, 0 } };	\
+	struct stat st_;						\
+									\
+	must(utimensat(AT_FDCWD, dir, ts_, 0), "utimensat");		\
+	must(op, what);							\
+	must(stat(dir, &st_), "stat");					\
+	ok(st_.st_mtim.tv_sec != 2000000000, "%s changes the "		\
+	    "directory's mtime", what);					\
+} while (0)
+
 static void
 t_attr(void)
 {
@@ -1249,6 +1458,17 @@ t_attr(void)
 	must(stat("d", &a), "stat");
 	ok(a.st_mtim.tv_sec != ts[1].tv_sec,
 	    "removing a file changes the directory's mtime");
+	must(mkdir("e", 0755), "mkdir");
+	mkfile("d/f", 1, 1);
+	mtimechg("d", "mkdir", mkdir("d/s", 0755));
+	mtimechg("d", "rmdir", rmdir("d/s"));
+	mtimechg("d", "rename in it", rename("d/f", "d/f2"));
+	mtimechg("d", "link", link("d/f2", "d/f3"));
+	must(utimensat(AT_FDCWD, "e", ts, 0), "utimensat");
+	mtimechg("d", "rename to another", rename("d/f2", "e/f2"));
+	must(stat("e", &a), "stat");
+	ok(a.st_mtim.tv_sec != ts[1].tv_sec, "rename to another directory "
+	    "changes its mtime");
 	mkfile("g", 1, 1);
 	must(stat("f", &a), "stat");
 	must(stat("g", &b), "stat");
@@ -2468,12 +2688,14 @@ static const struct test {
 	{ "namecache", t_namecache },
 	{ "names", t_names },		{ "readdir", t_readdir },
 	{ "readdir2", t_readdir2 },	{ "seekdir", t_seekdir },
+	{ "nlink", t_nlink },		{ "nlinkcheck", t_nlinkcheck },
 	{ "truncate", t_truncate },
 	{ "staletail", t_staletail },	{ "sparse", t_sparse },
 	{ "unlinked", t_unlinked },	{ "openrace", t_openrace },
 	{ "append", t_append },		{ "blockmap", t_blockmap },
 	{ "small", t_small },		{ "smallcheck", t_smallcheck },
-	{ "mmap", t_mmap },		{ "exec", t_exec },
+	{ "mmap", t_mmap },		{ "mmapself", t_mmapself },
+	{ "exec", t_exec },
 	{ "attr", t_attr },		{ "fsx", t_fsx },
 	{ "chflags", t_chflags },
 	{ "fsxtail", t_fsxtail },	{ "tree", t_tree },
@@ -2541,9 +2763,11 @@ main(int argc, char *argv[])
 	    t->fn == t_treecheck ? "tree" :
 	    t->fn == t_smallcheck ? "small" :
 	    t->fn == t_readaheadcheck ? "readahead" :
+	    t->fn == t_nlinkcheck ? "nlink" :
 	    t->fn == t_randwritecheck ? "randwrite" : t->name);
 	if (t->fn != t_treecheck && t->fn != t_smallcheck &&
 	    t->fn != t_readaheadcheck && t->fn != t_randwritecheck &&
+	    t->fn != t_nlinkcheck &&
 	    mkdir(dir, 0755) == -1 && (t->fn != t_randwrite || count < 2))
 		err(1, "FAIL: mkdir %s", dir);
 

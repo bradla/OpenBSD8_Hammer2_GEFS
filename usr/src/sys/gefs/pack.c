@@ -225,7 +225,7 @@ dir2statbuf(Xdir *d, struct vattr *va)
 	va->va_nlink = 1;
 	va->va_uid = d->uid;
 	va->va_gid = d->gid;
-	va->va_fsid = 42; 	// TODO
+	va->va_fsid = VNOVAL;	/* the caller knows: gefs_snapdev() */
 	va->va_fileid = gefs_ino(d->qid.path);
 	va->va_size = d->length;
 	va->va_blocksize = Blksz;

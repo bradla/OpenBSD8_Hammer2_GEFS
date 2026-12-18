@@ -20,12 +20,12 @@ SEED?=		1
 COUNT?=
 
 TESTS=		rmdir rename renameloop looprace link namecache names readdir \
-		readdir2 seekdir truncate \
+		readdir2 seekdir nlink truncate \
 		staletail sparse blockmap readahead small randwrite \
-		unlinked openrace orphan append mmap exec \
+		unlinked openrace orphan append mmap mmapself exec \
 		attr chflags fsx fsxtail tree parallel fsync remount crash \
 		header damaged extract space enospc \
-		readonly rootdir snapshot snapmounted mounttwice \
+		readonly rootdir snapshot snapmounted snapdev mounttwice \
 		mountboth
 
 .for t in ${TESTS}
@@ -41,11 +41,10 @@ REGRESS_ROOT_TARGETS=	${REGRESS_TARGETS}
 # Known bugs in gefs.  Take a test off this list when it reports
 # UNEXPECTED_PASS.
 #
-# attr		the mtime of a directory does not change
 # chflags	reports success, but sets nothing
 # names		names of 255 bytes are refused, and there is no pathconf
 .if ${FS} == "gefs"
-REGRESS_EXPECTED_FAILURES= run-attr run-names run-chflags
+REGRESS_EXPECTED_FAILURES= run-names run-chflags
 .endif
 
 # ffs does lose directories in this one

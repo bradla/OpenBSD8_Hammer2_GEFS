@@ -193,6 +193,8 @@ gefs_getdent(Mount *mnt, vlong pqid, Xdir *d)
 	rw_init(&de->lk, IPL_NONE);
 	rw_init(&de->vlk, "gefsvp");
 	mtx_init(&de->maplk, IPL_NONE);
+	mtx_init(&de->sublk, IPL_NONE);
+	mtx_init(&de->uiolk, IPL_NONE);
 	RBT_INIT(Wbtree, &de->wblk);
 	mnt->dtab[h] = de;
 Out:
@@ -319,6 +321,54 @@ gefs_clunkdent(Mount *mnt, Dent *de)
 	free(de, M_TEMP, sizeof(Dent));
 }
 
+/*
+ * st_dev of the files of a snapshot. main has the disk's, as on ffs:
+ * installboot finds the disk by it. Every other snapshot needs one of
+ * its own: its files have the same inode numbers as in main, and with
+ * the same st_dev too, cp(1) refuses to copy an old file back from a
+ * snapshot ("identical") and diff(1) and others take two versions for
+ * one file. Mounts of one snapshot share the number: they do have the
+ * same files. The others get a number no disk has: a major past the
+ * block devices, as vfs_getnewfsid() gives, and a minor made from the
+ * disk and the name, so that it is the same at the next mount.
+ * Called with fs->mountlk held, or before fs is in use.
+ */
+dev_t
+gefs_snapdev(Gefs *fs, char *name)
+{
+	struct vfsconf *vfc;
+	uint32_t h;
+	fsid_t fsid;
+	Mount *m;
+	dev_t d;
+	int i, used;
+
+	if(strcmp(name, "main") == 0)
+		return fs->dev->v_rdev;
+	vfc = vfs_byname(MOUNT_GEFS);
+	h = 2166136261U;
+	for(i = 0; i < sizeof(dev_t); i++)
+		h = (h ^ ((fs->dev->v_rdev >> (8*i)) & 0xff)) * 16777619U;
+	for(i = 0; name[i] != 0; i++)
+		h = (h ^ (uchar)name[i]) * 16777619U;
+	h ^= h >> 24;
+	for(i = 0; ; i++, h++){
+		/* 23 bits: dev_t is signed, and -1 is NODEV */
+		d = makedev(nblkdev + (vfc != NULL ? vfc->vfc_typenum : 0),
+		    h & 0x7fffff);
+		used = (fs->snapmnt != NULL && fs->snapmnt->dev == d);
+		for(m = agetp(&fs->mounts); m != nil; m = m->next)
+			if(m->dev == d)
+				used = 1;
+		fsid.val[0] = d;
+		fsid.val[1] = vfc != NULL ? vfc->vfc_typenum : 0;
+		if(vfs_getvfs(&fsid) != NULL)
+			used = 1;
+		if(!used || i == 1000)
+			return d;
+	}
+}
+
 Mount*
 gefs_getmount(Gefs *fs, char *name)
 {
@@ -361,6 +411,7 @@ gefs_getmount(Gefs *fs, char *name)
 	mnt->flag = flg;
 	mnt->next = hd;
 	mnt->fs = fs;
+	mnt->dev = gefs_snapdev(fs, name);
 	
 //	loadautos(mnt);
 
@@ -969,14 +1020,23 @@ gefs_open(void *v)
 }
 
 void
-gefs_touch(Dent *de, Msg *msg)
+gefs_touch(Dent *de, Msg *msg, char *buf)
 {
+	struct timespec now;
+	vlong t;
+
+	/* a name was made or removed in de: its mtime changes, as on ffs */
+	nanotime(&now);
+	t = SEC_TO_NSEC(now.tv_sec) + now.tv_nsec;
 	rw_enter(&de->lk, RW_WRITE);
 	de->d.qid.vers++;
+	de->d.mtime = t;
+	buf[0] = Owmtime;
+	PACK64(buf + 1, t);
 	msg->op = Owstat;
 	msg->p.k = de->k;
-	msg->p.v.v = "\0";
-	msg->p.v.nv = 1;
+	msg->p.v.v = buf;
+	msg->p.v.nv = Touchsz;
 	rw_exit(&de->lk);
 }
 
@@ -1006,12 +1066,18 @@ gefs_samename(Gefs *fs, Mount *mnt, Key *k, vlong qid)
 	return cur == qid ? 0 : ERESTART;
 }
 
+static void	subbegin(Dent*);
+static void	gefs_uioenter(Dent*, struct uio*, Uioproc*);
+static void	gefs_uioleave(Dent*, Uioproc*);
+static void	subend(Dent*, int);
+
 int
 gefs_create1(struct vnode *dvp, struct vnode **vpp,
     struct componentname *cnp, struct vattr *vap,
     int qtype, uvlong flag, vlong len, int devt, dev_t rdev)
 {
 	char *p, buf[Kvmax], upkbuf[Keymax], upvbuf[Maxent], name[Keymax];
+	char tbuf[Touchsz];
 	struct timespec now;
 	int nm, dgid, perm, err;
 	Mount *mnt;
@@ -1096,9 +1162,14 @@ gefs_create1(struct vnode *dvp, struct vnode **vpp,
 		mb[nm].p.v.nv = p - upvbuf;
 		nm++;
 	}
-	gefs_touch(pde, &mb[nm++]);
+	gefs_touch(pde, &mb[nm++], tbuf);
 	assert(nm <= nelem(mb));
-	if ((err = gefs_upsert(mnt, mb, nm)) != 0)
+	if(perm & GEFS_DMDIR)
+		subbegin(pde);
+	err = gefs_upsert(mnt, mb, nm);
+	if(perm & GEFS_DMDIR)
+		subend(pde, err == 0);
+	if(err != 0)
 		goto ecreate;
 	gefs_namechg(mnt, dvp, cnp);
 
@@ -1395,6 +1466,77 @@ gefs_orphmsg(Msg *m, vlong qid, char *kbuf)
 	m->p.v.nv = 1;
 }
 
+/*
+ * The link count of a directory is 2 and one for each subdirectory, as
+ * on ffs. gefs does not keep it on the disk: it is counted from the
+ * names the first time it is asked for, and then kept while the Dent
+ * is there. mkdir, rmdir and rename change it, and tell with subbegin()
+ * before they change the tree and subend() after it. A count is kept
+ * only when none of them started or ended meanwhile; that needs no
+ * fs->mutlk here, which getattr could not take: it holds the vnode.
+ * The count must be right. fts(3) stops looking for directories when
+ * it has seen as many as it says (rm -r, find), so a low one would
+ * keep them from some directories.
+ */
+static void
+subbegin(Dent *de)
+{
+	mtx_enter(&de->sublk);
+	de->nsubgen++;
+	mtx_leave(&de->sublk);
+}
+
+static void
+subend(Dent *de, int n)
+{
+	mtx_enter(&de->sublk);
+	if(de->nsubok)
+		de->nsub += n;
+	de->nsubgen++;
+	mtx_leave(&de->sublk);
+}
+
+static vlong
+gefs_nsub(Gefs *fs, Mount *mnt, Dent *de)
+{
+	char pfx[Dpfxsz];
+	vlong n;
+	Scan *s;
+	int gen, err;
+
+	mtx_enter(&de->sublk);
+	if(de->nsubok){
+		n = de->nsub;
+		mtx_leave(&de->sublk);
+		return n;
+	}
+	gen = de->nsubgen;
+	mtx_leave(&de->sublk);
+
+	n = 0;
+	s = malloc(sizeof(Scan), M_TEMP, M_WAITOK);
+	packdkey(pfx, sizeof(pfx), de->d.qid.path, nil, 0);
+	gefs_btnewscan(s, pfx, sizeof(pfx));
+	s->ra = 1;
+	err = gefs_btenter(fs, agetp(&mnt->root), s);
+	while(err == 0 && gefs_btnext(fs, s, &s->kv, &err) != 0)
+		if(UNPACK32(s->kv.v.v + 21) & GEFS_DMDIR)	/* mode */
+			n++;
+	if(s->path != nil)
+		gefs_btexit(fs, s);
+	free(s, M_TEMP, sizeof(Scan));
+	if(err != 0)
+		return 0;	/* 1 in all: "not known" */
+
+	mtx_enter(&de->sublk);
+	if(!de->nsubok && de->nsubgen == gen && (gen & 1) == 0){
+		de->nsub = n;
+		de->nsubok = 1;
+	}
+	mtx_leave(&de->sublk);
+	return n;
+}
+
 /* The last name of de is deleted. Caller holds fs->mutlk and de->lk. */
 static void
 gefs_gone(Mount *mnt, Dent *de, int orphan)
@@ -1455,7 +1597,7 @@ int
 gefs_remove1(struct vnode *dvp, struct vnode *vp, struct componentname *cnp)
 {
 //	char *e;
-	char *buf, nkbuf[Maxent], hkbuf[9], hvbuf[8], okbuf[9];
+	char *buf, nkbuf[Maxent], hkbuf[9], hvbuf[8], okbuf[9], tbuf[Touchsz];
 	int nm, err, last, orphan;
 	Msg mb[5];
 	Mount *mnt;
@@ -1569,9 +1711,14 @@ gefs_remove1(struct vnode *dvp, struct vnode *vp, struct componentname *cnp)
 			orphan = 1;
 		}
 	}
-	gefs_touch(dvp->v_data, &mb[nm++]);
+	gefs_touch(dvp->v_data, &mb[nm++], tbuf);
 	assert(nm <= nelem(mb));
-	if ((err = gefs_upsert(mnt, mb, nm)) != 0)
+	if(dent->d.qid.type & GEFS_QTDIR)
+		subbegin(dvp->v_data);
+	err = gefs_upsert(mnt, mb, nm);
+	if(dent->d.qid.type & GEFS_QTDIR)
+		subend(dvp->v_data, err == 0 ? -1 : 0);
+	if(err != 0)
 		goto Error1;
 	gefs_namechg(mnt, dvp, cnp);
 	if(vp->v_type == VDIR)
@@ -1638,7 +1785,7 @@ gefs_link(void *v)
 	struct vnode *vp = ap->a_vp;
 	struct componentname *cnp = ap->a_cnp;
 	char *buf, *obuf, *nbuf, *ibuf, *p;
-	char name[Keymax], hkbuf[9], hvbuf[8];
+	char name[Keymax], hkbuf[9], hvbuf[8], tbuf[Touchsz];
 	Dent *de, *pde;
 	Mount *mnt;
 	Gefs *fs;
@@ -1733,7 +1880,7 @@ gefs_link(void *v)
 	dir2kv(pde->d.qid.path, &n, &mb[nm].p, nbuf, Kvmax);
 	nm++;
 
-	gefs_touch(pde, &mb[nm++]);		/* directory changed */
+	gefs_touch(pde, &mb[nm++], tbuf);	/* directory changed */
 	assert(nm <= nelem(mb));
 	if((err = gefs_upsert(mnt, mb, nm)) != 0)
 		goto Error1;
@@ -2524,6 +2671,7 @@ gefs_write(void *v)
 	Bptr *bp;
 	Msg *kv;
 	Tree *t;
+	Uioproc u;
 	Pstart(t0);
 
 	de = vp->v_data;
@@ -2562,6 +2710,7 @@ gefs_write(void *v)
 		}
 	}
 	rw_enter(&de->lk, RW_WRITE);
+	gefs_uioenter(de, uio, &u);
 	od = de->d;
 	w = 0;
 	o = uio->uio_offset;
@@ -2660,6 +2809,7 @@ gefs_write(void *v)
 			    unpackbp(kv[i].p.v.v, kv[i].p.v.nv));
 	flushed = 1;
 done:
+	gefs_uioleave(de, &u);
 	rw_exit(&de->lk);
 //	rw_exit(&f->lk);
 	rw_exit(&fs->mutlk);
@@ -2683,6 +2833,7 @@ ewrite:
 		for(j = 0; j < i; j++)
 			gefs_freebp(fs, t, bp[j]);
 error:
+	gefs_uioleave(de, &u);
 	rw_exit(&de->lk);
 //	rw_exit(&f->lk);
 	rw_exit(&fs->mutlk);
@@ -2700,16 +2851,21 @@ gefs_getattr(void *v)
 	Dent *dent = vp->v_data;
 	Mount *mnt;
 	Gefs *fs;
+	vlong nsub;
 
 	mnt = vp->v_mount->mnt_data;
 	fs = mnt->fs;
 	gefs_epochstart(fs);
+	nsub = -1;
+	if(vp->v_type == VDIR && !dent->gone)
+		nsub = gefs_nsub(fs, mnt, dent);
 	rw_enter(&dent->lk, RW_READ);
 	vattr_null(vap);
 	dir2statbuf(&dent->d, vap);
-	vap->va_nlink = dent->nlink;		/* new: 1 unless linked */
-	/* st_dev is the disk partition, as on ffs (installboot uses it) */
-	vap->va_fsid = fs->dev->v_rdev;
+	vap->va_nlink = dent->nlink;		/* 1 unless linked */
+	if(vp->v_type == VDIR)	/* see subbegin() */
+		vap->va_nlink = dent->gone ? 0 : nsub < 0 ? 1 : 2 + nsub;
+	vap->va_fsid = mnt->dev;	/* see gefs_snapdev() */
 	rw_exit(&dent->lk);
 	gefs_epochend(fs);
 	return 0;
@@ -3018,14 +3174,15 @@ gefs_rename(void *v)
 	struct componentname *fn = ap->a_fcnp;
 	struct componentname *tn = ap->a_tcnp;
 	char fkbuf[Maxent], tkbuf[Maxent], hkbuf[9], hvbuf[8], okbuf[9];
+	char tbuf[Touchsz], tbuf2[Touchsz];
 	Key fk, tk;	/* source and target name keys (not de->k: links share the Dent) */
 	char *nbuf, *rnbuf, *upbuf;
-	int error, orphan;
-	Dent *de, *tde, *tpde;
+	int error, orphan, isdir, ok, replaced;
+	Dent *de, *tde, *tpde, *fpde;
 	Mount *mnt;
 	Gefs *fs;
 	Xdir n;
-	Msg mb[8];
+	Msg mb[10];
 	Key k;
 	int nm;
 
@@ -3201,9 +3358,29 @@ Again:
 		nm++;
 	}
 
-//	gefs_touch(f->dir, &mb[nm++]);
-	assert(nm < nelem(mb));
+	/* both directories changed */
+	gefs_touch(fdvp->v_data, &mb[nm++], tbuf);
+	if(tdvp->v_data != fdvp->v_data)
+		gefs_touch(tpde, &mb[nm++], tbuf2);
+	assert(nm <= nelem(mb));
+	/* a directory leaves fdvp for tdvp, and may take an empty one's place */
+	isdir = (de->d.qid.type & GEFS_QTDIR) != 0;
+	fpde = fdvp->v_data;
+	if(isdir){
+		subbegin(fpde);
+		if(tpde != fpde)
+			subbegin(tpde);
+	}
 	error = gefs_upsert(mnt, mb, nm);
+	if(isdir){
+		ok = (error == 0);
+		replaced = (tvp != NULL && tvp->v_type == VDIR);
+		if(tpde != fpde){
+			subend(fpde, -ok);
+			subend(tpde, ok - (ok && replaced));
+		}else
+			subend(fpde, -(ok && replaced));
+	}
 	if(error == 0){
 		gefs_cpkey(&de->k, &k, de->buf, sizeof(de->buf));
 		de->d.name = de->buf + 11;
@@ -3336,6 +3513,63 @@ gefs_readb(Gefs *fs, Tree *t, Dent *d, vlong o, vlong end, vlong *fop,
 	return gefs_getblkra(fs, bp, GBraw, ra, err);
 }
 
+/*
+ * read and write copy from and to user memory with de->lk held. That
+ * memory may be a mapping of the same file, and then the copy faults,
+ * and uvm reads the page in with VOP_READ, which wants de->lk again.
+ * A second reader would be let in, but not while a writer waits: and
+ * the writer waits for us. On ffs vn_read() and vn_write() hold the
+ * vnode lock, and uvn_io() locks with LK_RECURSEFAIL: the page-in
+ * fails with EDEADLK, and the read or write with EFAULT. gefs vnodes
+ * have no lock, so we tell it here: who is copying, for which file.
+ */
+static void
+gefs_uioenter(Dent *de, struct uio *uio, Uioproc *u)
+{
+	u->p = NULL;
+	if(uio->uio_segflg != UIO_USERSPACE)
+		return;
+	u->p = curproc;
+	mtx_enter(&de->uiolk);
+	u->next = de->uiop;
+	de->uiop = u;
+	mtx_leave(&de->uiolk);
+}
+
+static void
+gefs_uioleave(Dent *de, Uioproc *u)
+{
+	Uioproc **pp;
+
+	if(u->p == NULL)
+		return;
+	mtx_enter(&de->uiolk);
+	for(pp = &de->uiop; *pp != NULL; pp = &(*pp)->next)
+		if(*pp == u){
+			*pp = u->next;
+			break;
+		}
+	mtx_leave(&de->uiolk);
+}
+
+/* a page-in of the file, from a copy of ours to or from it */
+static int
+gefs_uiomine(Dent *de, struct uio *uio)
+{
+	Uioproc *u;
+	int mine;
+
+	if(uio->uio_segflg != UIO_SYSSPACE || de->uiop == NULL)
+		return 0;
+	mine = 0;
+	mtx_enter(&de->uiolk);
+	for(u = de->uiop; u != NULL; u = u->next)
+		if(u->p == curproc)
+			mine = 1;
+	mtx_leave(&de->uiolk);
+	return mine;
+}
+
 int
 gefs_read1(struct vnode *vp, struct uio *uio)
 {
@@ -3346,15 +3580,20 @@ gefs_read1(struct vnode *vp, struct uio *uio)
 	Tree *t;
 	Blk *b;
 	Rahead ra;
+	Uioproc u;
 	int err;
 
 	mnt = vp->v_mount->mnt_data;
 	fs = mnt->fs;
-	gefs_epochstart(fs);
 	de = vp->v_data;
+	if(gefs_uiomine(de, uio))
+		return EDEADLK;		/* see gefs_uioenter() */
+	gefs_epochstart(fs);
 	err = 0;
 	rw_enter(&de->lk, RW_READ);
+	gefs_uioenter(de, uio, &u);
 	if(uio->uio_offset >= de->d.length){
+		gefs_uioleave(de, &u);
 		rw_exit(&de->lk);
 		gefs_epochend(fs);
 		return 0;
@@ -3377,6 +3616,7 @@ gefs_read1(struct vnode *vp, struct uio *uio)
 			gefs_ramore(fs, t, &ra);
 		b = gefs_readb(fs, t, de, o, ra.end, &fo, &ra, &err);
 		if(b == NULL && err != ENOENT){
+			gefs_uioleave(de, &u);
 			rw_exit(&de->lk);
 			gefs_epochend(fs);
 			return err;
@@ -3397,6 +3637,7 @@ gefs_read1(struct vnode *vp, struct uio *uio)
 		o += n;
 		c -= n;
 	}
+	gefs_uioleave(de, &u);
 	rw_exit(&de->lk);
 	gefs_epochend(fs);
 	return err;

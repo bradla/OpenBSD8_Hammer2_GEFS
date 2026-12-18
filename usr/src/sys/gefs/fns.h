@@ -66,7 +66,7 @@ int	gefs_clunkmount(Mount*);
 Dent*	gefs_getdent(Mount*, vlong, Xdir*);
 Dent*	gefs_finddent(Mount*, uvlong);
 void	gefs_clunkdent(Mount*, Dent*);
-void	gefs_touch(Dent*, Msg*);
+void	gefs_touch(Dent*, Msg*, char*);
 int	gefs_vget(struct mount*, ino_t, struct vnode**);
 int	gefs_ioctl(void*);
 
@@ -107,6 +107,7 @@ void	gefs_setflag(Blk *b, int, int);
 char*	estrdup(char*);
 
 int	gefs_keycmp(Key *, Key *);
+dev_t	gefs_snapdev(Gefs*, char*);
 #define gefs_ino(qpath)	((qpath) == 0 ? Qrootino : (uvlong)(qpath))
 void	gefs_cpkey(Key*, Key*, char*, int);
 void	gefs_cpkvp(Kvp*, Kvp*, char*, int);

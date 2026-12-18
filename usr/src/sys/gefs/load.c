@@ -269,6 +269,7 @@ gefs_mountfs(struct mount *mp, struct vnode *devvp, const char *fspec,
 	rw_init(&fs->quitlk, IPL_NONE);
 
 	fs->snapmnt = dump;
+	dump->dev = gefs_snapdev(fs, "dump");
 	fs->narena = 1;
 	fs->waitdl.hd = Zb;
 	fs->waitdl.tl = Zb;
@@ -364,6 +365,9 @@ attach:
 	mp->mnt_data = mnt;
 	mp->mnt_flag |= MNT_LOCAL;
 	mp->mnt_stat.f_iosize = Blksz;
+	/* as ffs: the st_dev of its files, and the type */
+	mp->mnt_stat.f_fsid.val[0] = mnt->dev;
+	mp->mnt_stat.f_fsid.val[1] = mp->mnt_vfc->vfc_typenum;
 	strlcpy(mp->mnt_stat.f_mntonname, path, sizeof(mp->mnt_stat.f_mntonname));
 	strlcpy(mp->mnt_stat.f_mntfromname, fspec, sizeof(mp->mnt_stat.f_mntfromname));
 	if(!(mp->mnt_flag & MNT_RDONLY))

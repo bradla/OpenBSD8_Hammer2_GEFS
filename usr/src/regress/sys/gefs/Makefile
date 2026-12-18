@@ -41,10 +41,9 @@ REGRESS_ROOT_TARGETS=	${REGRESS_TARGETS}
 # Known bugs in gefs.  Take a test off this list when it reports
 # UNEXPECTED_PASS.
 #
-# chflags	reports success, but sets nothing
 # names		names of 255 bytes are refused, and there is no pathconf
 .if ${FS} == "gefs"
-REGRESS_EXPECTED_FAILURES= run-names run-chflags
+REGRESS_EXPECTED_FAILURES= run-names
 .endif
 
 # ffs does lose directories in this one

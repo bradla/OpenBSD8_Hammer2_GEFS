@@ -365,6 +365,8 @@ enum{
 #define GEFS_FSYMLINK	0x1		/* attribute bit to track symlinks */
 #define GEFS_FREFCNT	0x2		/* attribute to indicate refcount */
 #define GEFS_FDEVNOD	0x4		/* attribute to indicate refcount */
+/* the high 32 bits of Xdir.flag hold the chflags(2) flags: gefs_vaflags() */
+#define GEFS_FVASHIFT	32
 
 /*
  * Operations for the allocation log.

@@ -109,6 +109,7 @@ char*	estrdup(char*);
 int	gefs_keycmp(Key *, Key *);
 dev_t	gefs_snapdev(Gefs*, char*);
 #define gefs_ino(qpath)	((qpath) == 0 ? Qrootino : (uvlong)(qpath))
+#define gefs_vaflags(d)	((u_int)((d)->flag >> GEFS_FVASHIFT))
 void	gefs_cpkey(Key*, Key*, char*, int);
 void	gefs_cpkvp(Kvp*, Kvp*, char*, int);
 

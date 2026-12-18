@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 
@@ -70,9 +71,13 @@ fails(int r, int want, const char *what)
 
 	if (r != -1)
 		ok(0, "%s: succeeded, expected \"%s\"", what, strerror(want));
-	else
+	else {
+		char got[NL_TEXTMAX];	/* strerror() has one buffer */
+
+		strlcpy(got, strerror(e), sizeof(got));
 		ok(e == want, "%s: got \"%s\", expected \"%s\"", what,
-		    strerror(e), strerror(want));
+		    got, strerror(want));
+	}
 }
 
 /* the call must work; there is no point in going on if it does not */
@@ -1482,6 +1487,11 @@ static void
 t_chflags(void)
 {
 	struct stat st;
+	struct timeval tv[2] = { { 1, 0 }, { 1, 0 } };
+	int mib[2] = { CTL_KERN, KERN_SECURELVL }, level, fd, status;
+	size_t len = sizeof(level);
+	pid_t pid;
+	char buf[100];
 
 	mkfile("f", 10, 1);
 	if (chflags("f", UF_NODUMP) == -1) {
@@ -1491,6 +1501,160 @@ t_chflags(void)
 	must(stat("f", &st), "stat");
 	ok(st.st_flags == UF_NODUMP, "chflags works but the flag is not set");
 	must(chflags("f", 0), "chflags");
+	must(stat("f", &st), "stat");
+	ok(st.st_flags == 0, "flags not cleared: %#x", st.st_flags);
+
+	/* immutable: no writing, no names, no attributes */
+	must(chflags("f", UF_IMMUTABLE), "chflags uchg");
+	fails(open("f", O_WRONLY), EPERM, "open immutable for writing");
+	fails(open("f", O_RDWR | O_APPEND), EPERM, "open immutable to append");
+	fails(truncate("f", 0), EPERM, "truncate immutable");
+	fails(unlink("f"), EPERM, "unlink immutable");
+	fails(rename("f", "g"), EPERM, "rename immutable");
+	fails(link("f", "g"), EPERM, "link immutable");
+	fails(chmod("f", 0600), EPERM, "chmod immutable");
+	fails(chown("f", 1, 1), EPERM, "chown immutable");
+	fails(utimes("f", tv), EPERM, "utimes immutable");
+	ok(access("g", F_OK) == -1, "g was made");
+	ok(isfile("f", 10, 1), "immutable file changed");
+	must(chflags("f", 0), "chflags nouchg");
+	must(chmod("f", 0600), "chmod after nouchg");
+	must(unlink("f"), "unlink after nouchg");
+
+	/* append-only: written only at the end, and kept */
+	mkfile("a", 10, 2);
+	must(chflags("a", UF_APPEND), "chflags uappnd");
+	fails(open("a", O_WRONLY), EPERM, "open append-only without O_APPEND");
+	fails(open("a", O_RDWR | O_TRUNC | O_APPEND), EPERM,
+	    "open append-only with O_TRUNC");
+	fails(truncate("a", 5), EPERM, "truncate append-only");
+	fails(unlink("a"), EPERM, "unlink append-only");
+	fails(rename("a", "b"), EPERM, "rename append-only");
+	fails(link("a", "b"), EPERM, "link append-only");
+	fails(chmod("a", 0600), EPERM, "chmod append-only");
+	fd = must(open("a", O_WRONLY | O_APPEND), "open append-only O_APPEND");
+	must(write(fd, "0123456789", 10), "append");
+	/* pwrite(2) has an offset of its own: IO_APPEND is not set */
+	fails(pwrite(fd, "abc", 3, 0), EPERM, "pwrite inside append-only");
+	must(pwrite(fd, "abc", 3, 20), "pwrite at the end of append-only");
+	must(close(fd), "close");
+	must(stat("a", &st), "stat");
+	ok(st.st_size == 23, "append-only file size %lld, expected 23",
+	    (long long)st.st_size);
+	fd = must(open("a", O_RDONLY), "open");
+	ok(pread(fd, buf, 13, 10) == 13 && memcmp(buf, "0123456789abc", 13) == 0,
+	    "appended data");
+	must(close(fd), "close");
+	must(chflags("a", 0), "chflags nouappnd");
+	must(unlink("a"), "unlink after nouappnd");
+
+	/* immutable directory: no new or removed names */
+	must(mkdir("d", 0755), "mkdir");
+	mkfile("d/y", 1, 3);
+	must(chflags("d", UF_IMMUTABLE), "chflags uchg d");
+	fails(open("d/x", O_WRONLY | O_CREAT, 0644), EPERM, "create in immutable");
+	fails(mkdir("d/x", 0755), EPERM, "mkdir in immutable");
+	fails(unlink("d/y"), EPERM, "unlink in immutable");
+	fails(rename("d/y", "y"), EPERM, "rename out of immutable");
+	must(chflags("d", 0), "chflags nouchg d");
+	must(unlink("d/y"), "unlink");
+	must(rmdir("d"), "rmdir");
+	must(mkdir("d", 0755), "mkdir");
+	must(chflags("d", UF_IMMUTABLE), "chflags uchg d");
+	fails(rmdir("d"), EPERM, "rmdir immutable");
+	must(chflags("d", 0), "chflags nouchg d");
+	must(rmdir("d"), "rmdir");
+
+	/* append-only directory: new names only */
+	must(mkdir("e", 0755), "mkdir");
+	must(chflags("e", UF_APPEND), "chflags uappnd e");
+	mkfile("e/x", 1, 4);
+	mkfile("y", 1, 5);
+	fails(unlink("e/x"), EPERM, "unlink in append-only");
+	fails(rename("e/x", "e/z"), EPERM, "rename in append-only");
+	fails(rename("y", "e/x"), EPERM, "rename over a name in append-only");
+	must(rename("y", "e/y"), "rename into append-only");
+	must(chflags("e", 0), "chflags nouappnd e");
+	must(unlink("e/x"), "unlink");
+	must(unlink("e/y"), "unlink");
+	must(rmdir("e"), "rmdir");
+
+	/* hard links share the flags */
+	mkfile("h", 10, 6);
+	must(link("h", "h2"), "link");
+	must(chflags("h", UF_IMMUTABLE | UF_NODUMP), "chflags linked");
+	must(stat("h2", &st), "stat");
+	ok(st.st_flags == (UF_IMMUTABLE | UF_NODUMP),
+	    "other name of a linked file has flags %#x", st.st_flags);
+	fails(unlink("h2"), EPERM, "unlink other name of immutable");
+
+	/* the owner may change only the user flags */
+	mkfile("u", 10, 7);
+	must(chown("u", 32767, 32767), "chown");
+	must(chflags("u", SF_ARCHIVED), "chflags arch");
+	mkfile("r", 10, 8);
+	if ((pid = must(fork(), "fork")) == 0) {
+		if (setgid(32767) == -1 || setuid(32767) == -1)
+			_exit(2);
+		if (chflags("u", UF_NODUMP) == -1 ||
+		    chflags("u", UF_NODUMP | SF_ARCHIVED | SF_IMMUTABLE) != -1 ||
+		    errno != EPERM ||
+		    chflags("r", UF_NODUMP) != -1 || errno != EPERM)
+			_exit(1);
+		_exit(0);
+	}
+	must(waitpid(pid, &status, 0), "waitpid");
+	ok(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "owner flag changes wrong (%#x)", status);
+	must(stat("u", &st), "stat");
+	ok(st.st_flags == (SF_ARCHIVED | UF_NODUMP),
+	    "owner's chflags gave %#x", st.st_flags);
+	must(chflags("u", UF_IMMUTABLE), "chflags");	/* root: replaces all */
+	must(stat("u", &st), "stat");
+	ok(st.st_flags == UF_IMMUTABLE, "root's chflags gave %#x", st.st_flags);
+	must(chflags("u", 0), "chflags");
+
+	/* system flags: root may clear them only at securelevel <= 0 */
+	if (sysctl(mib, 2, &level, &len, NULL, 0) == 0 && level <= 0) {
+		must(chflags("r", SF_IMMUTABLE), "chflags schg");
+		fails(unlink("r"), EPERM, "unlink schg");
+		fails(open("r", O_WRONLY), EPERM, "open schg for writing");
+		must(chflags("r", 0), "chflags noschg");
+	}
+	must(unlink("r"), "unlink");
+
+	/* kept on disk: see t_chflagscheck */
+	mkfile("p1", 10, 9);
+	must(chflags("p1", UF_IMMUTABLE | UF_NODUMP | SF_ARCHIVED), "chflags");
+	mkfile("p2", 10, 10);
+	must(chflags("p2", UF_APPEND), "chflags");
+	/* written and changed at once: the length must not be lost */
+	mkfile("p3", 100000, 11);
+	must(chflags("p3", UF_NODUMP), "chflags");
+	must(chflags("h", UF_NODUMP | UF_APPEND), "chflags linked");
+}
+
+static void
+t_chflagscheck(void)
+{
+	struct stat st;
+
+	must(stat("p1", &st), "stat p1");
+	ok(st.st_flags == (UF_IMMUTABLE | UF_NODUMP | SF_ARCHIVED),
+	    "p1 flags %#x after remount", st.st_flags);
+	must(stat("p2", &st), "stat p2");
+	ok(st.st_flags == UF_APPEND, "p2 flags %#x after remount", st.st_flags);
+	must(stat("p3", &st), "stat p3");
+	ok(st.st_flags == UF_NODUMP, "p3 flags %#x after remount", st.st_flags);
+	ok(isfile("p3", 100000, 11), "p3 contents after remount");
+	must(stat("h2", &st), "stat h2");
+	ok(st.st_flags == (UF_NODUMP | UF_APPEND),
+	    "h2 flags %#x after remount", st.st_flags);
+	fails(unlink("p1"), EPERM, "unlink immutable after remount");
+	fails(open("p2", O_WRONLY), EPERM, "open append-only after remount");
+	must(chflags("p1", 0), "chflags");
+	must(chflags("p2", 0), "chflags");
+	must(chflags("h", 0), "chflags");
 }
 
 /*
@@ -2697,7 +2861,7 @@ static const struct test {
 	{ "mmap", t_mmap },		{ "mmapself", t_mmapself },
 	{ "exec", t_exec },
 	{ "attr", t_attr },		{ "fsx", t_fsx },
-	{ "chflags", t_chflags },
+	{ "chflags", t_chflags },	{ "chflagscheck", t_chflagscheck },
 	{ "fsxtail", t_fsxtail },	{ "tree", t_tree },
 	{ "treecheck", t_treecheck },	{ "parallel", t_parallel },
 	{ "fsync", t_fsync },		{ "enospc", t_enospc },
@@ -2764,10 +2928,11 @@ main(int argc, char *argv[])
 	    t->fn == t_smallcheck ? "small" :
 	    t->fn == t_readaheadcheck ? "readahead" :
 	    t->fn == t_nlinkcheck ? "nlink" :
+	    t->fn == t_chflagscheck ? "chflags" :
 	    t->fn == t_randwritecheck ? "randwrite" : t->name);
 	if (t->fn != t_treecheck && t->fn != t_smallcheck &&
 	    t->fn != t_readaheadcheck && t->fn != t_randwritecheck &&
-	    t->fn != t_nlinkcheck &&
+	    t->fn != t_nlinkcheck && t->fn != t_chflagscheck &&
 	    mkdir(dir, 0755) == -1 && (t->fn != t_randwrite || count < 2))
 		err(1, "FAIL: mkdir %s", dir);
 

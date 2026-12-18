@@ -236,7 +236,7 @@ dir2statbuf(Xdir *d, struct vattr *va)
 	va->va_ctime.tv_sec = d->mtime/Nsec;
 	va->va_ctime.tv_nsec = d->mtime%Nsec;
 	va->va_gen = d->qid.vers;
-	va->va_flags = 0;	// TODO
+	va->va_flags = gefs_vaflags(d);
 	va->va_bytes = d->length;
 	va->va_filerev = d->qid.vers;
 	va->va_vaflags = 0;

@@ -900,6 +900,9 @@ Out:
 int
 gefs_open(void *v)
 {
+	struct vop_open_args *ap = v;
+	Dent *de = ap->a_vp->v_data;
+	u_int fl;
 #ifdef NOTYET
 	char *p, *e, buf[Kvmax];
 	int mbits;
@@ -1016,6 +1019,12 @@ gefs_open(void *v)
 
 	respond(m, &r);
 #endif
+	/* as ufs_open: an append-only file is opened for writing only to append */
+	rw_enter(&de->lk, RW_READ);
+	fl = gefs_vaflags(&de->d);
+	rw_exit(&de->lk);
+	if((fl & APPEND) && (ap->a_mode & (FWRITE|O_APPEND)) == FWRITE)
+		return EPERM;
 	return 0;
 }
 
@@ -1629,6 +1638,16 @@ gefs_remove1(struct vnode *dvp, struct vnode *vp, struct componentname *cnp)
 		err = EPERM;
 		goto Error1;
 	}
+	/*
+	 * As ufs_remove and ufs_rmdir: an immutable or append-only file
+	 * keeps its names, and an append-only directory its entries.
+	 * Flags change only under fs->mutlk, which we hold.
+	 */
+	if((gefs_vaflags(&dent->d) & (IMMUTABLE|APPEND)) ||
+	    (gefs_vaflags(&((Dent*)dvp->v_data)->d) & APPEND)){
+		err = EPERM;
+		goto Error1;
+	}
 	if(dent->gone){
 		err = ERESTART;		/* see gefs_samename() */
 		goto Error1;
@@ -1826,6 +1845,10 @@ gefs_link(void *v)
 		err = EPERM;		/* sys_linkat checks too */
 		goto Error1;
 	}
+	if(gefs_vaflags(&de->d) & (IMMUTABLE|APPEND)){
+		err = EPERM;		/* as ufs_link */
+		goto Error1;
+	}
 	if(de->nlink >= LINK_MAX){
 		err = EMLINK;
 		goto Error1;
@@ -1940,6 +1963,7 @@ gefs_access(void *v)
 	mode_t fmode;
 	uid_t uid;
 	gid_t gid;
+	u_int fl;
 
 	if(ap->a_mode & VWRITE){
 		switch(vp->v_type){
@@ -1953,13 +1977,17 @@ gefs_access(void *v)
 			break;
 		}
 	}
-	if(vnoperm(vp))
-		return 0;
 	rw_enter(&de->lk, RW_READ);
+	fl = gefs_vaflags(&de->d);
 	fmode = de->d.mode & ALLPERMS;
 	uid = de->d.uid;
 	gid = de->d.gid;
 	rw_exit(&de->lk);
+	/* as ufs_access: nobody writes an immutable file, not even root */
+	if((ap->a_mode & VWRITE) && (fl & IMMUTABLE))
+		return EPERM;
+	if(vnoperm(vp))
+		return 0;
 	return vaccess(vp->v_type, fmode, uid, gid, ap->a_mode, ap->a_cred);
 }
 
@@ -2722,6 +2750,11 @@ gefs_write(void *v)
 	}
 	if(ap->a_ioflag & IO_APPEND)
 		o = de->d.length;
+	/* as ffs_write: an append-only file only grows at its end */
+	if((gefs_vaflags(&de->d) & APPEND) && o != de->d.length){
+		err = EPERM;
+		goto error;
+	}
 	t = agetp(&mnt->root);
 	i = 0;
 	if(c != 0 && (o & ~(Blksz-1)) > de->d.length){
@@ -2888,7 +2921,8 @@ gefs_setattr(void *v)
 	struct ucred *cred = ap->a_cred;
 	char *opbuf;
 	char *p, /* *e,*/ *strs;
-	int op, err, mode;
+	int op, err, mode, fonly;
+	u_int fl, nfl;
 	uid_t nuid;
 	gid_t ngid;
 	Mount *mnt;
@@ -2913,6 +2947,13 @@ gefs_setattr(void *v)
 	fs = mnt->fs;
 	if((err = gefs_admit(fs, 0, 0)) != 0)
 		return err;
+	/*
+	 * An immutable or append-only file can't be truncated: say so
+	 * before its pages are cut below. Checked again under the locks.
+	 */
+	if(vap->va_size != VNOVAL && vap->va_flags == VNOVAL &&
+	    (gefs_vaflags(&de->d) & (IMMUTABLE|APPEND)))
+		return EPERM;
 	/* see gefs_write(); and changed pages past the end must be gone */
 	resize = 0;
 	if(vap->va_size != VNOVAL && vp->v_type == VREG){
@@ -2938,9 +2979,52 @@ gefs_setattr(void *v)
 		goto Error;
 	}
 
-	/* the rest of this only knows what is in the tree */
-	if(vap->va_size != VNOVAL && vap->va_size != de->d.length &&
-	    de->wqueued){
+	/*
+	 * chflags(2), as ufs_setattr: the owner may change the user
+	 * flags while no system flag is set; root may change all of
+	 * them, but may not clear system immutable or append-only at
+	 * securelevel > 0. Once a file is immutable or append-only,
+	 * nothing else about it changes.
+	 */
+	fl = gefs_vaflags(&de->d);
+	nfl = fl;
+	if(vap->va_flags != VNOVAL){
+		if(vp->v_mount->mnt_flag & MNT_RDONLY){
+			err = EROFS;
+			goto Error;
+		}
+		if(cred->cr_uid != de->d.uid && !vnoperm(vp) &&
+		    (err = suser_ucred(cred)) != 0)
+			goto Error;
+		if(cred->cr_uid == 0 || vnoperm(vp)){
+			if((fl & (SF_IMMUTABLE|SF_APPEND)) && securelevel > 0){
+				err = EPERM;
+				goto Error;
+			}
+			nfl = vap->va_flags;
+		}else{
+			if((fl & (SF_IMMUTABLE|SF_APPEND)) ||
+			    (vap->va_flags & UF_SETTABLE) != vap->va_flags){
+				err = EPERM;
+				goto Error;
+			}
+			nfl = (fl & SF_SETTABLE) | (vap->va_flags & UF_SETTABLE);
+		}
+	}
+	fonly = 0;
+	if(vap->va_flags != VNOVAL && (nfl & (IMMUTABLE|APPEND)))
+		fonly = 1;	/* ufs_setattr returns here */
+	else if(nfl & (IMMUTABLE|APPEND)){
+		err = EPERM;
+		goto Error;
+	}
+
+	/*
+	 * The rest of this only knows what is in the tree. A flags
+	 * change writes the whole entry, length included.
+	 */
+	if(((!fonly && vap->va_size != VNOVAL && vap->va_size != de->d.length) ||
+	    nfl != fl) && de->wqueued){
 		if((err = gefs_wbflush(fs, de, 0)) != 0)
 			goto Error;
 		gefs_wbunqueue(fs, de);
@@ -2949,8 +3033,12 @@ gefs_setattr(void *v)
 	t = agetp(&mnt->root);
 	n = de->d;
 	n.qid.vers++;
+	n.flag = (n.flag & ~(~0ULL << GEFS_FVASHIFT)) |
+	    ((uvlong)nfl << GEFS_FVASHIFT);
 	p = opbuf+1;
 	op = 0;
+	if(fonly)
+		goto Pack;
 
 //	if(d.qid.path != ~0 || d.qid.vers != ~0 || d.qid.type != 0xff || d.type != 0xffff || d.dev != ~0)
 //		err(Ewstatq);
@@ -3057,6 +3145,7 @@ gefs_setattr(void *v)
 				op |= Owatime;
 		}
 	}
+Pack:
 	if(op & Owmode){
 		n.qid.type = n.mode>>24;
 		PACK32(p, n.mode);
@@ -3091,7 +3180,18 @@ gefs_setattr(void *v)
 	}
 	opbuf[0] = op;
 	/* a deleted file has no entry to store this in */
-	if(!de->gone){
+	if(!de->gone && nfl != fl){
+		/*
+		 * Flags have no Owstat bit: a kernel without this code
+		 * would misread one. Write the whole entry instead; its
+		 * value is the packdval() layout for Kent and Kino alike.
+		 */
+		mb[nm].op = Oinsert;
+		mb[nm].p.k = de->mk;
+		mb[nm].p.v.v = strs;
+		mb[nm].p.v.nv = packdval(strs, Kvmax, &n) - strs;
+		nm++;
+	}else if(!de->gone){
 		mb[nm].op = Owstat;
 		mb[nm].p.k = de->mk;	/* metadata key: == k unless hard-linked */
 		mb[nm].p.v.v = opbuf;
@@ -3265,6 +3365,14 @@ Again:
 	if(error == 0 && tvp != NULL &&
 	    (((Dent*)tvp->v_data)->d.qid.type & GEFS_QTDIR))
 		error = gefs_dirempty(fs, mnt, tvp->v_data);
+	/* as ufs_rename: immutable and append-only names stay where they are */
+	if(error == 0 && ((gefs_vaflags(&de->d) & (IMMUTABLE|APPEND)) ||
+	    (gefs_vaflags(&((Dent*)fdvp->v_data)->d) & APPEND)))
+		error = EPERM;
+	if(error == 0 && tvp != NULL &&
+	    ((gefs_vaflags(&((Dent*)tvp->v_data)->d) & (IMMUTABLE|APPEND)) ||
+	    (gefs_vaflags(&tpde->d) & APPEND)))
+		error = EPERM;
 	if(error != 0){
 		rw_exit(&fs->mutlk);
 		if(tdvp == tvp)

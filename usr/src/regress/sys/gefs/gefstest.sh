@@ -441,6 +441,13 @@ attr)
 	[ "$(stat -f %Sm -t %Y $MNT/m)" != 2000 ] ||
 	    fail "after remount, the directory has the old mtime"
 	;;
+chflags)
+	# file flags are enforced, and kept by a remount
+	setup 512
+	t chflags || exit 1
+	doumount; domount
+	t chflagscheck || fail "after remount"
+	;;
 nlink)
 	# link counts of directories, and the same after a remount
 	setup 512
